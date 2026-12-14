@@ -1,0 +1,62 @@
+name: Build BottomMicCam IPA (TrollStore)
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'ios/**'
+      - '.github/workflows/build-ipa.yml'
+  workflow_dispatch:
+
+jobs:
+  build-ios-ipa:
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Build unsigned Release archive
+        working-directory: ios
+        run: |
+          xcodebuild archive \
+            -project BottomMicCam.xcodeproj \
+            -scheme BottomMicCam \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -archivePath "$PWD/build/BottomMicCam.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            DEVELOPMENT_TEAM=""
+
+      - name: Package .ipa for TrollStore
+        working-directory: ios
+        run: |
+          rm -rf Payload BottomMicCam-TrollStore.ipa
+          mkdir -p Payload
+          cp -R "build/BottomMicCam.xcarchive/Products/Applications/BottomMicCam.app" Payload/
+          zip -9 -r BottomMicCam-TrollStore.ipa Payload
+          rm -rf Payload
+          ls -lh BottomMicCam-TrollStore.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BottomMicCam-TrollStore-IPA
+          path: ios/BottomMicCam-TrollStore.ipa
+          retention-days: 30

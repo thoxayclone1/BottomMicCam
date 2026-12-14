@@ -1,0 +1,13 @@
+# Build artifacts & OS files
+ios/build/
+ios/BottomMicCam.xcodeproj/
+*.ipa
+*.xcarchive
+.DS_Store
+
+# Python
+__pycache__/
+*.py[cod]
+pc-receiver/.venv/
+pc-receiver/venv/
+*.log
