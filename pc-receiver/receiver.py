@@ -36,6 +36,7 @@ from protocol import (
     build_control,
     build_packet,
     read_packet,
+    read_packet_buffered,
 )
 from usbmux import UsbDevice, UsbMuxError, connect_usb, list_usb_devices
 from virtual_cam import OBSVirtualCamWriter, UnityCaptureWriter
@@ -61,7 +62,8 @@ class StreamSession:
         self._stop_event = threading.Event()
         self._reader_thread: Optional[threading.Thread] = None
         self._decoder_thread: Optional[threading.Thread] = None
-        self._video_queue: queue.Queue[Tuple[bytes, bool]] = queue.Queue(maxsize=3)
+        self._video_queue: queue.Queue[Tuple[bytes, bool]] = queue.Queue(maxsize=20)
+        self._drop_until_keyframe: bool = False
 
         self._vcam_mode: str = "unity"  # "unity" | "obs" | "http_only"
         self._vcam_lock = threading.Lock()
@@ -113,9 +115,14 @@ class StreamSession:
         self._start_with_socket(sock, f"Wi-Fi ({ip}:{port})")
 
     def _start_with_socket(self, sock: socket.socket, label: str) -> None:
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2 * 1024 * 1024)
+        except OSError:
+            pass
         self._sock = sock
         self._stop_event.clear()
         self._is_connected = True
+        self._drop_until_keyframe = False
         while not self._video_queue.empty():
             try:
                 self._video_queue.get_nowait()
@@ -180,12 +187,12 @@ class StreamSession:
         if sock is None:
             return
         last_ping = time.monotonic()
+        reader = sock.makefile("rb", buffering=65536)
         try:
             while not self._stop_event.is_set():
                 try:
-                    pkt_type, flags, _ts_ms, payload = read_packet(sock)
+                    pkt_type, flags, _ts_ms, payload = read_packet_buffered(reader)
                 except socket.timeout:
-                    # Send heartbeat ping on idle timeout
                     now = time.monotonic()
                     if now - last_ping >= 2.0:
                         last_ping = now
@@ -195,16 +202,28 @@ class StreamSession:
 
                 if pkt_type == PKT_VIDEO:
                     is_kf = bool(flags & FLAG_KEYFRAME)
+                    if self._drop_until_keyframe:
+                        if not is_kf:
+                            continue
+                        self._drop_until_keyframe = False
+
                     if self._video_queue.full():
-                        # Drop oldest frame if decoder momentarily lags so latency stays minimal
-                        try:
-                            self._video_queue.get_nowait()
-                        except queue.Empty:
-                            pass
+                        if is_kf:
+                            # Fresh keyframe arrived: safely clear stale GOP frames without corrupting H.264 refs
+                            while not self._video_queue.empty():
+                                try:
+                                    self._video_queue.get_nowait()
+                                except queue.Empty:
+                                    break
+                        else:
+                            # Never drop a single mid-GOP P-frame; wait cleanly for next keyframe instead
+                            self._drop_until_keyframe = True
+                            continue
+
                     try:
                         self._video_queue.put_nowait((payload, is_kf))
                     except queue.Full:
-                        pass
+                        self._drop_until_keyframe = True
 
                 elif pkt_type == PKT_AUDIO:
                     self.audio_bridge.push_pcm_int16(payload)
@@ -222,6 +241,10 @@ class StreamSession:
                 self._is_connected = False
                 self.on_connection_change(False, f"Mất kết nối ({exc})")
         finally:
+            try:
+                reader.close()
+            except Exception:
+                pass
             self._stop_event.set()
             self._is_connected = False
 
@@ -231,7 +254,7 @@ class StreamSession:
         fast_flag = getattr(av.codec.context.Flags2, "fast", getattr(av.codec.context.Flags2, "FAST", 0))
         codec.flags |= low_delay_flag
         codec.flags2 |= fast_flag
-        codec.thread_type = "SLICE"
+        codec.thread_type = "AUTO"
 
         got_keyframe = False
         frame_count = 0
@@ -253,7 +276,6 @@ class StreamSession:
                 packet = av.Packet(annexb_bytes)
                 frames = codec.decode(packet)
             except av.AVError:
-                # Re-sync cleanly on next keyframe
                 got_keyframe = False
                 self.send_control("request_keyframe")
                 continue
@@ -269,11 +291,14 @@ class StreamSession:
                     frame_count = 0
                     fps_window_start = now
 
-                # 1. Push to active Windows Virtual Camera backend
+                reusable_rgba = None
+
+                # 1. Push full-resolution 30/60fps frame to active Windows Virtual Camera backend
                 with self._vcam_lock:
                     mode = self._vcam_mode
                     if mode == "unity":
                         rgba = frame.to_ndarray(format="rgba")
+                        reusable_rgba = rgba
                         res = self._unity_cam.send_rgba(rgba)
                         if res == "ok":
                             self.vcam_status = f"UnityCapture đang phát ({w}x{h})"
@@ -285,7 +310,6 @@ class StreamSession:
                         nv12_frame = frame.reformat(format="nv12")
                         y_bytes = bytes(nv12_frame.planes[0])
                         uv_bytes = bytes(nv12_frame.planes[1])
-                        # Handle row stride padding if linesize > width
                         y_ls = nv12_frame.planes[0].line_size
                         if y_ls != w:
                             y_arr = np.frombuffer(y_bytes, dtype=np.uint8).reshape(h, y_ls)[:, :w]
@@ -302,20 +326,31 @@ class StreamSession:
                     else:
                         self.vcam_status = f"HTTP OBS: http://127.0.0.1:{MJPEG_PORT}/"
 
-                # 2. Update GUI preview (~25 fps cap so Tkinter never slows 60fps Virtual Cam)
-                need_preview = (now - self._last_preview_ts) >= 0.04
+                # 2. Lightweight GUI preview (~20fps, half-res downsampled to avoid GIL spikes) & optional MJPEG
+                need_preview = (now - self._last_preview_ts) >= 0.05
                 need_mjpeg = self.mjpeg_server.has_clients and (now - last_mjpeg_ts) >= (1.0 / max(1, self.target_fps))
                 if need_preview or need_mjpeg:
-                    rgb = frame.to_ndarray(format="rgb24")
-                    if need_preview:
-                        self._last_preview_ts = now
-                        with self._preview_lock:
-                            self._latest_preview_rgb = rgb
                     if need_mjpeg:
+                        rgb_full = reusable_rgba[:, :, :3] if reusable_rgba is not None else frame.to_ndarray(format="rgb24")
                         last_mjpeg_ts = now
                         buf = io.BytesIO()
-                        Image.fromarray(rgb).save(buf, format="JPEG", quality=82)
+                        Image.fromarray(rgb_full).save(buf, format="JPEG", quality=82)
                         self.mjpeg_server.push_jpeg(buf.getvalue())
+                        if need_preview:
+                            self._last_preview_ts = now
+                            step = 2 if w >= 1280 else 1
+                            with self._preview_lock:
+                                self._latest_preview_rgb = np.ascontiguousarray(rgb_full[::step, ::step, :])
+                    elif need_preview:
+                        self._last_preview_ts = now
+                        step = 2 if w >= 1280 else 1
+                        if reusable_rgba is not None:
+                            preview_rgb = np.ascontiguousarray(reusable_rgba[::step, ::step, :3])
+                        else:
+                            rgb_full = frame.to_ndarray(format="rgb24")
+                            preview_rgb = np.ascontiguousarray(rgb_full[::step, ::step, :])
+                        with self._preview_lock:
+                            self._latest_preview_rgb = preview_rgb
 
 
 class DiscoveryListener:

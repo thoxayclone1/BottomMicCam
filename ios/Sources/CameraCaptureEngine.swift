@@ -291,21 +291,23 @@ final class CameraCaptureEngine: NSObject {
         session.beginConfiguration()
         session.sessionPreset = .inputPriority
 
-        if let existingInput = currentInput {
-            session.removeInput(existingInput)
-            currentInput = nil
-        }
-
-        do {
-            let input = try AVCaptureDeviceInput(device: device)
-            if session.canAddInput(input) {
-                session.addInput(input)
-                currentInput = input
-                currentDevice = device
+        if currentDevice !== device || currentInput == nil {
+            if let existingInput = currentInput {
+                session.removeInput(existingInput)
+                currentInput = nil
             }
-        } catch {
-            session.commitConfiguration()
-            return
+
+            do {
+                let input = try AVCaptureDeviceInput(device: device)
+                if session.canAddInput(input) {
+                    session.addInput(input)
+                    currentInput = input
+                    currentDevice = device
+                }
+            } catch {
+                session.commitConfiguration()
+                return
+            }
         }
 
         if !session.outputs.contains(videoOutput) {
@@ -365,19 +367,38 @@ final class CameraCaptureEngine: NSObject {
             try device.lockForConfiguration()
             if let fmt = chosenFormat {
                 device.activeFormat = fmt
-                let maxSupported = fmt.videoSupportedFrameRateRanges.map { $0.maxFrameRate }.max() ?? 30.0
-                let minSupported = fmt.videoSupportedFrameRateRanges.map { $0.minFrameRate }.min() ?? 15.0
-                let effectiveFPS = max(minSupported, min(targetFPS, maxSupported))
-                let frameDuration = CMTime(value: 1, timescale: CMTimeScale(round(effectiveFPS)))
-                device.activeVideoMinFrameDuration = frameDuration
-                device.activeVideoMaxFrameDuration = frameDuration
 
+                // Pick a valid frame duration strictly inside the active format's supported range
+                if let bestRange = fmt.videoSupportedFrameRateRanges
+                    .sorted(by: { $0.maxFrameRate > $1.maxFrameRate })
+                    .first {
+                    let frameDuration: CMTime
+                    if targetFPS >= bestRange.maxFrameRate - 0.1 {
+                        frameDuration = bestRange.minFrameDuration
+                    } else if targetFPS <= bestRange.minFrameRate + 0.1 {
+                        frameDuration = bestRange.maxFrameDuration
+                    } else {
+                        let desired = CMTime(value: 1, timescale: CMTimeScale(round(targetFPS)))
+                        if desired < bestRange.minFrameDuration {
+                            frameDuration = bestRange.minFrameDuration
+                        } else if desired > bestRange.maxFrameDuration {
+                            frameDuration = bestRange.maxFrameDuration
+                        } else {
+                            frameDuration = desired
+                        }
+                    }
+                    device.activeVideoMinFrameDuration = frameDuration
+                    device.activeVideoMaxFrameDuration = frameDuration
+                }
+
+                // CRITICAL: On iOS, setting isVideoHDREnabled (even to `false`) when
+                // fmt.isVideoHDRSupported == false (such as 60fps formats on iPhone XS Max)
+                // throws NSInvalidArgumentException and crashes the app!
                 if fmt.isVideoHDRSupported {
                     device.automaticallyAdjustsVideoHDREnabled = false
                     device.isVideoHDREnabled = wantHDR
                 } else {
-                    device.automaticallyAdjustsVideoHDREnabled = false
-                    device.isVideoHDREnabled = false
+                    device.automaticallyAdjustsVideoHDREnabled = true
                 }
             }
             if device.isLowLightBoostSupported {

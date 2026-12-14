@@ -12,8 +12,9 @@ final class StreamServer {
     private var activeConnection: NWConnection?
 
     private var inFlightVideoCount: Int = 0
-    private let maxInFlightVideo: Int = 2
+    private let maxInFlightVideo: Int = 12
     private var needsKeyFrameAfterDrop: Bool = false
+    private var lastKeyFrameRequestTime: CFAbsoluteTime = 0
 
     private var beaconTimer: DispatchSourceTimer?
     private var beaconSocketFD: Int32 = -1
@@ -56,7 +57,7 @@ final class StreamServer {
         networkQueue.async { [weak self] in
             guard let self, let conn = self.activeConnection, conn.state == .ready else { return }
 
-            // Drop stale non-keyframe frames under network backpressure so latency never grows
+            // Drop stale non-keyframe frames only under sustained backpressure so normal 60fps bursts flow smoothly
             if self.inFlightVideoCount >= self.maxInFlightVideo {
                 if !isKeyframe {
                     self.needsKeyFrameAfterDrop = true
@@ -68,7 +69,11 @@ final class StreamServer {
                 if isKeyframe {
                     self.needsKeyFrameAfterDrop = false
                 } else {
-                    self.onRequestKeyFrame?()
+                    let now = CFAbsoluteTimeGetCurrent()
+                    if now - self.lastKeyFrameRequestTime >= 0.6 {
+                        self.lastKeyFrameRequestTime = now
+                        self.onRequestKeyFrame?()
+                    }
                     return
                 }
             }

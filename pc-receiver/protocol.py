@@ -78,3 +78,21 @@ def read_packet(sock: socket.socket) -> Tuple[int, int, int, bytes]:
         raise ValueError(f"Gói tin quá lớn: {payload_len} bytes")
     payload = read_exact(sock, payload_len)
     return pkt_type, flags, ts_ms, payload
+
+
+def read_packet_buffered(reader) -> Tuple[int, int, int, bytes]:
+    """Read one framed packet from a buffered socket file object (fewer syscalls, smoother 60fps)."""
+    header = reader.read(HEADER_SIZE)
+    if not header or len(header) < HEADER_SIZE:
+        raise EOFError("Kết nối TCP đã đóng")
+    magic, pkt_type, flags, _reserved, payload_len, ts_ms = HEADER_STRUCT.unpack(header)
+    if magic != MAGIC:
+        raise ValueError(f"Sai magic header: {magic!r}")
+    if payload_len > MAX_PAYLOAD_SIZE:
+        raise ValueError(f"Gói tin quá lớn: {payload_len} bytes")
+    if payload_len == 0:
+        return pkt_type, flags, ts_ms, b""
+    payload = reader.read(payload_len)
+    if not payload or len(payload) < payload_len:
+        raise EOFError("Kết nối TCP đã đóng giữa chừng")
+    return pkt_type, flags, ts_ms, payload

@@ -177,7 +177,7 @@ class UnityCaptureWriter:
         if header.maxSize < data_size:
             return "too_large"
 
-        wait_res = kernel32.WaitForSingleObject(self._h_mutex, 100)
+        wait_res = kernel32.WaitForSingleObject(self._h_mutex, 15)
         if wait_res != WAIT_OBJECT_0:
             return "busy"
         try:

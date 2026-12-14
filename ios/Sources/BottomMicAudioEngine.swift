@@ -77,6 +77,7 @@ final class BottomMicAudioEngine {
     private var gainLinear: Float = 1.0
     private var gainDBValue: Float = 0.0
     private var mutedValue: Bool = false
+    private var vlogRecordingActive: Bool = false
     private var preset: AudioSessionPreset = .measurement
     private var forcedDataSourceID: Int? = nil // nil = auto-lock Bottom mic
     private let windFilter = BiquadHighPassFilter()
@@ -119,6 +120,12 @@ final class BottomMicAudioEngine {
     func setMuted(_ muted: Bool) {
         stateLock.lock()
         mutedValue = muted
+        stateLock.unlock()
+    }
+
+    func setVlogRecordingActive(_ active: Bool) {
+        stateLock.lock()
+        vlogRecordingActive = active
         stateLock.unlock()
     }
 
@@ -409,14 +416,19 @@ final class BottomMicAudioEngine {
         stateLock.lock()
         let gain = gainLinear
         let muted = mutedValue
+        let needStereo = vlogRecordingActive
+        let hpfCutoff = windFilterMode.cutoffHz
+        stateLock.unlock()
+
         var sumSquares: Float = 0.0
         var peak: Float = 0.0
         var monoInt16 = [Int16](repeating: 0, count: frameCount)
-        var stereoInt16 = [Int16](repeating: 0, count: frameCount * 2)
+        var stereoInt16 = needStereo ? [Int16](repeating: 0, count: frameCount * 2) : []
 
         if !muted {
             for i in 0..<frameCount {
-                let filtered = windFilter.process(floatChannel[i])
+                let raw = floatChannel[i]
+                let filtered = (hpfCutoff > 1.0) ? windFilter.process(raw) : raw
                 var s = filtered * gain
                 // Gentle soft limiter above 0.88 to prevent harsh clipping during loud vlogs/gaming
                 if abs(s) > 0.88 {
@@ -428,11 +440,12 @@ final class BottomMicAudioEngine {
                 if absVal > peak { peak = absVal }
                 let sample = Int16(clamped * 32767.0)
                 monoInt16[i] = sample
-                stereoInt16[i * 2] = sample
-                stereoInt16[i * 2 + 1] = sample
+                if needStereo {
+                    stereoInt16[i * 2] = sample
+                    stereoInt16[i * 2 + 1] = sample
+                }
             }
         }
-        stateLock.unlock()
 
         let now = CACurrentMediaTime()
         if now - lastMeterNotifyTime >= 0.05 { // 20 Hz UI VU meter updates
@@ -443,8 +456,8 @@ final class BottomMicAudioEngine {
             onMeterUpdate?(max(-90.0, rmsDB), max(-90.0, peakDB))
         }
 
-        // 1. Direct host-timestamped Dual-Mono Stereo buffer for 0ms lip-sync Vlog AVAssetWriter
-        if let vlogCallback = onVlogAudioBuffer {
+        // 1. Direct host-timestamped Dual-Mono Stereo buffer only when actively recording Vlog
+        if needStereo, let vlogCallback = onVlogAudioBuffer {
             let stereoData = stereoInt16.withUnsafeBytes { Data($0) }
             vlogCallback(stereoData, frameCount, hostCMTime)
         }

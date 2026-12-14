@@ -74,9 +74,11 @@ class VirtualMicAudioBridge:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._buffer = bytearray()
-        # Cap buffer at ~100 ms (4800 mono Int16 samples = 9600 bytes) to prevent drift
-        self._max_buffer_bytes = int(AUDIO_SAMPLE_RATE * 0.100) * 2
-        self._target_trim_bytes = int(AUDIO_SAMPLE_RATE * 0.035) * 2
+        # Smooth jitter cushion: prebuffer 40 ms before playback, trim back to 60 ms if > 180 ms
+        self._prefill_bytes = int(AUDIO_SAMPLE_RATE * 0.040) * 2
+        self._target_trim_bytes = int(AUDIO_SAMPLE_RATE * 0.060) * 2
+        self._max_buffer_bytes = int(AUDIO_SAMPLE_RATE * 0.180) * 2
+        self._primed: bool = False
 
         self._stream: Optional[sd.OutputStream] = None
         self._device_index: Optional[int] = None
@@ -119,8 +121,8 @@ class VirtualMicAudioBridge:
                 samplerate=AUDIO_SAMPLE_RATE,
                 channels=self._channels,
                 dtype="float32",
-                blocksize=480,  # 10 ms callbacks
-                latency="low",
+                blocksize=960,  # 20 ms callbacks matching iPhone 20 ms PCM chunks (smooth under GIL)
+                latency=0.04,
                 callback=self._audio_callback,
             )
             self._stream.start()
@@ -140,6 +142,7 @@ class VirtualMicAudioBridge:
             self._stream = None
         with self._lock:
             self._buffer.clear()
+            self._primed = False
 
     def push_pcm_int16(self, pcm_bytes: bytes) -> None:
         if not pcm_bytes:
@@ -156,15 +159,25 @@ class VirtualMicAudioBridge:
         needed_bytes = frames * 2
         with self._lock:
             available = len(self._buffer)
+            if not self._primed:
+                if available < max(needed_bytes, self._prefill_bytes):
+                    outdata.fill(0.0)
+                    self.rms_db = -90.0
+                    self.peak_db = -90.0
+                    return
+                self._primed = True
+
             if available >= needed_bytes:
                 raw = bytes(self._buffer[:needed_bytes])
                 del self._buffer[:needed_bytes]
             elif available > 0:
                 raw = bytes(self._buffer)
                 self._buffer.clear()
+                self._primed = False
                 self.underrun_count += 1
             else:
                 raw = b""
+                self._primed = False
                 self.underrun_count += 1
 
         if not raw:
@@ -175,6 +188,10 @@ class VirtualMicAudioBridge:
 
         samples = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
         if len(samples) < frames:
+            # Smooth short fade-out at end of partial buffer to avoid audible click
+            fade = min(32, len(samples))
+            if fade > 1:
+                samples[-fade:] *= np.linspace(1.0, 0.0, fade, dtype=np.float32)
             padded = np.zeros(frames, dtype=np.float32)
             padded[: len(samples)] = samples
             samples = padded

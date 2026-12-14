@@ -280,6 +280,7 @@ final class AppController: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 self.isRecordingVlog = false
+                self.audioEngine.setVlogRecordingActive(false)
                 self.lastRecordedURL = result.localURL
                 self.freeStorageGB = VlogRecorder.freeStorageGB()
                 self.showToast(result.message, isError: !result.savedToPhotos)
@@ -290,6 +291,7 @@ final class AppController: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 self.isRecordingVlog = false
+                self.audioEngine.setVlogRecordingActive(false)
                 self.showToast(err, isError: true)
             }
         }
@@ -440,6 +442,7 @@ final class AppController: ObservableObject {
         recordingDurationSec = 0
         recordingSizeMB = 0
         isRecordingVlog = true
+        audioEngine.setVlogRecordingActive(true)
         // Subtle haptic feedback on start
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         vlogRecorder.startRecording(
@@ -452,6 +455,7 @@ final class AppController: ObservableObject {
 
     func stopVlogRecording() {
         guard isRecordingVlog else { return }
+        audioEngine.setVlogRecordingActive(false)
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         vlogRecorder.stopRecording()
     }
