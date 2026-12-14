@@ -11,7 +11,7 @@ final class PreviewContainerView: UIView {
         layer as! AVCaptureVideoPreviewLayer
     }
 
-    var onTapFocus: ((CGPoint) -> Void)?
+    var onTapFocus: ((CGPoint, CGPoint) -> Void)? // (normalizedDevicePoint, viewLocalPoint)
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -25,15 +25,15 @@ final class PreviewContainerView: UIView {
     }
 
     @objc private func handleTap(_ recognizer: UITapGestureRecognizer) {
-        let pt = recognizer.location(in: self)
-        let devicePoint = previewLayer.captureDevicePointConverted(fromLayerPoint: pt)
-        onTapFocus?(devicePoint)
+        let viewPt = recognizer.location(in: self)
+        let devicePoint = previewLayer.captureDevicePointConverted(fromLayerPoint: viewPt)
+        onTapFocus?(devicePoint, viewPt)
     }
 }
 
 struct CameraPreviewView: UIViewRepresentable {
     let session: AVCaptureSession
-    let onTapFocus: (CGPoint) -> Void
+    let onTapFocus: (CGPoint, CGPoint) -> Void
 
     func makeUIView(context: Context) -> PreviewContainerView {
         let view = PreviewContainerView()

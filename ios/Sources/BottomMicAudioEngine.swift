@@ -1,5 +1,6 @@
 import AVFoundation
 import Accelerate
+import CoreMedia
 import Foundation
 import QuartzCore
 
@@ -14,8 +15,58 @@ struct AudioDiagnosticSnapshot {
     let statusMessage: String
 }
 
-/// Dedicated AVAudioEngine pipeline that forces the iPhone's Bottom (charging-port)
+/// Lightweight 2nd-order Butterworth High-Pass Filter (48 kHz) to cut wind rumble & handling noise in vlogs.
+private final class BiquadHighPassFilter {
+    private var b0: Float = 1
+    private var b1: Float = 0
+    private var b2: Float = 0
+    private var a1: Float = 0
+    private var a2: Float = 0
+    private var z1: Float = 0
+    private var z2: Float = 0
+    private var enabled: Bool = false
+
+    func configure(cutoffHz: Double, sampleRate: Double = 48_000) {
+        if cutoffHz <= 1.0 {
+            enabled = false
+            reset()
+            return
+        }
+        let omega = 2.0 * Double.pi * cutoffHz / sampleRate
+        let cosW = cos(omega)
+        let sinW = sin(omega)
+        let q = 0.70710678 // Butterworth maximally flat Q
+        let alpha = sinW / (2.0 * q)
+
+        let a0 = 1.0 + alpha
+        b0 = Float(((1.0 + cosW) / 2.0) / a0)
+        b1 = Float((-(1.0 + cosW)) / a0)
+        b2 = Float(((1.0 + cosW) / 2.0) / a0)
+        a1 = Float((-2.0 * cosW) / a0)
+        a2 = Float((1.0 - alpha) / a0)
+        enabled = true
+        reset()
+    }
+
+    func reset() {
+        z1 = 0
+        z2 = 0
+    }
+
+    @inline(__always)
+    func process(_ x: Float) -> Float {
+        guard enabled else { return x }
+        let y = b0 * x + z1
+        z1 = b1 * x - a1 * y + z2
+        z2 = b2 * x - a2 * y
+        return y
+    }
+}
+
+/// Dedicated AVAudioEngine pipeline that forces the iPhone's healthy Bottom (or Back)
 /// microphone regardless of which camera (front / back 1x / back 2x) is active.
+/// Outputs BOTH low-latency Mono PCM for PC streaming AND Host-Clock synchronized
+/// Dual-Mono Stereo PCM for 0ms lip-sync 4K Vlog recording.
 final class BottomMicAudioEngine {
     private let audioQueue = DispatchQueue(label: "com.bottommiccam.audio", qos: .userInteractive)
     private var engine = AVAudioEngine()
@@ -28,13 +79,19 @@ final class BottomMicAudioEngine {
     private var mutedValue: Bool = false
     private var preset: AudioSessionPreset = .measurement
     private var forcedDataSourceID: Int? = nil // nil = auto-lock Bottom mic
+    private let windFilter = BiquadHighPassFilter()
+    private var windFilterMode: WindFilterMode = .off
 
     private var pcmAccumulator = Data()
     private let chunkBytes = StreamConstants.audioChunkSamples * MemoryLayout<Int16>.size // 1920 bytes = 20 ms
     private let startTime = CACurrentMediaTime()
 
+    /// Streaming callback: fixed 20ms Mono Int16 PCM chunks (48 kHz)
     var onAudioPCM: ((Data, UInt32) -> Void)?
-    var onMeterUpdate: ((Float, Float) -> Void)? // (rmsDB, peakDB)
+    /// Vlog recording callback: Interleaved Stereo (Dual-Mono L=R) Int16 PCM @ 48kHz + exact Host CMTime
+    var onVlogAudioBuffer: ((Data, Int, CMTime) -> Void)?
+    /// Live VU callback: (rmsDB, peakDB)
+    var onMeterUpdate: ((Float, Float) -> Void)?
     var onDiagnosticsChanged: ((AudioDiagnosticSnapshot) -> Void)?
 
     private var routeObserver: NSObjectProtocol?
@@ -65,6 +122,13 @@ final class BottomMicAudioEngine {
         stateLock.unlock()
     }
 
+    func setWindFilter(_ mode: WindFilterMode) {
+        stateLock.lock()
+        windFilterMode = mode
+        windFilter.configure(cutoffHz: mode.cutoffHz, sampleRate: StreamConstants.audioSampleRate)
+        stateLock.unlock()
+    }
+
     func setAudioPreset(_ newPreset: AudioSessionPreset) {
         audioQueue.async { [weak self] in
             guard let self else { return }
@@ -90,7 +154,9 @@ final class BottomMicAudioEngine {
             guard let self else { return }
             let session = AVAudioSession.sharedInstance()
             if let mic = session.availableInputs?.first(where: { $0.portType == .builtInMic }),
-               let back = mic.dataSources?.first(where: { $0.orientation == .back || $0.dataSourceName.lowercased().contains("back") }) {
+               let back = mic.dataSources?.first(where: {
+                   $0.orientation == .back || $0.dataSourceName.lowercased().contains("back")
+               }) {
                 self.forcedDataSourceID = back.dataSourceID.intValue
                 if self.isRunning {
                     self.restartLocked()
@@ -114,10 +180,14 @@ final class BottomMicAudioEngine {
         }
     }
 
-    func reassertBottomMic() {
+    func reassertPreferredMic() {
         audioQueue.async { [weak self] in
             guard let self, self.isRunning else { return }
-            self.applyPreferredBottomMicLocked()
+            let sources = self.applyPreferredMicLocked()
+            let snap = self.readCurrentDiagnosticsLocked(availableSources: sources, statusMessage: "Đang thu 48kHz Mono")
+            DispatchQueue.main.async {
+                self.onDiagnosticsChanged?(snap)
+            }
         }
     }
 
@@ -140,7 +210,6 @@ final class BottomMicAudioEngine {
             self?.onDiagnosticsChanged?(snapshot)
         }
 
-        // Re-create engine after AVAudioSession reconfiguration to avoid stale hardware format
         engine = AVAudioEngine()
         let inputNode = engine.inputNode
         let hwFormat = inputNode.outputFormat(forBus: 0)
@@ -173,10 +242,13 @@ final class BottomMicAudioEngine {
         audioConverter.sampleRateConverterQuality = AVAudioQuality.high.rawValue
         self.converter = audioConverter
 
-        // Tap size ~20 ms at hardware sample rate
+        stateLock.lock()
+        windFilter.configure(cutoffHz: windFilterMode.cutoffHz, sampleRate: StreamConstants.audioSampleRate)
+        stateLock.unlock()
+
         let tapFrames = AVAudioFrameCount(max(512, Int(hwFormat.sampleRate * 0.020)))
-        inputNode.installTap(onBus: 0, bufferSize: tapFrames, format: hwFormat) { [weak self] buffer, _ in
-            self?.processInputBuffer(buffer, targetFormat: targetFloatFormat)
+        inputNode.installTap(onBus: 0, bufferSize: tapFrames, format: hwFormat) { [weak self] buffer, audioTime in
+            self?.processInputBuffer(buffer, at: audioTime, targetFormat: targetFloatFormat)
         }
 
         do {
@@ -214,7 +286,6 @@ final class BottomMicAudioEngine {
 
         do {
             let mode: AVAudioSession.Mode = (preset == .measurement) ? .measurement : .default
-            // Deliberately omit .allowBluetooth so Bluetooth accessories don't hijack the bottom mic.
             try session.setCategory(.playAndRecord, mode: mode, options: [.defaultToSpeaker, .mixWithOthers])
             try? session.setPreferredSampleRate(StreamConstants.audioSampleRate)
             try? session.setPreferredIOBufferDuration(0.010)
@@ -224,12 +295,12 @@ final class BottomMicAudioEngine {
             statusNote = "Lỗi AVAudioSession: \(error.localizedDescription)"
         }
 
-        let sources = applyPreferredBottomMicLocked()
+        let sources = applyPreferredMicLocked()
         return readCurrentDiagnosticsLocked(availableSources: sources, statusMessage: statusNote)
     }
 
     @discardableResult
-    private func applyPreferredBottomMicLocked() -> [MicSourceInfo] {
+    private func applyPreferredMicLocked() -> [MicSourceInfo] {
         let session = AVAudioSession.sharedInstance()
         guard let inputs = session.availableInputs,
               let builtInMic = inputs.first(where: { $0.portType == .builtInMic }) else {
@@ -242,7 +313,6 @@ final class BottomMicAudioEngine {
             return []
         }
 
-        // Choose explicitly requested source or auto-select Bottom/Lower mic
         var chosen: AVAudioSessionDataSourceDescription?
         if let forcedID = forcedDataSourceID {
             chosen = dataSources.first(where: { $0.dataSourceID.intValue == forcedID })
@@ -253,7 +323,7 @@ final class BottomMicAudioEngine {
         }
 
         if let target = chosen {
-            // Avoid stereo polar pattern because iPhone XS Max stereo mixes broken front/back mics
+            // Keep mono omnidirectional/cardioid so iOS never mixes the broken Front mic into stereo
             if let patterns = target.supportedPolarPatterns {
                 if patterns.contains(.omnidirectional) {
                     try? target.setPreferredPolarPattern(.omnidirectional)
@@ -308,8 +378,12 @@ final class BottomMicAudioEngine {
         )
     }
 
-    private func processInputBuffer(_ inputBuffer: AVAudioPCMBuffer, targetFormat: AVAudioFormat) {
+    private func processInputBuffer(_ inputBuffer: AVAudioPCMBuffer, at audioTime: AVAudioTime, targetFormat: AVAudioFormat) {
         guard let converter = self.converter else { return }
+
+        let hostCMTime: CMTime = audioTime.isHostTimeValid
+            ? CMClockMakeHostTimeFromSystemUnits(audioTime.hostTime)
+            : CMClockGetTime(CMClockGetHostTimeClock())
 
         let ratio = targetFormat.sampleRate / inputBuffer.format.sampleRate
         let outCapacity = AVAudioFrameCount(ceil(Double(inputBuffer.frameLength) * ratio)) + 32
@@ -335,33 +409,33 @@ final class BottomMicAudioEngine {
         stateLock.lock()
         let gain = gainLinear
         let muted = mutedValue
-        stateLock.unlock()
-
         var sumSquares: Float = 0.0
         var peak: Float = 0.0
-        var int16Samples = [Int16](repeating: 0, count: frameCount)
+        var monoInt16 = [Int16](repeating: 0, count: frameCount)
+        var stereoInt16 = [Int16](repeating: 0, count: frameCount * 2)
 
-        if muted {
-            // Emit clean silence so PC Virtual Mic never starves
-            sumSquares = 0.0
-            peak = 0.0
-        } else {
+        if !muted {
             for i in 0..<frameCount {
-                var s = floatChannel[i] * gain
-                // Gentle soft limiter above 0.90 to prevent harsh digital clipping during loud gaming moments
-                if abs(s) > 0.90 {
+                let filtered = windFilter.process(floatChannel[i])
+                var s = filtered * gain
+                // Gentle soft limiter above 0.88 to prevent harsh clipping during loud vlogs/gaming
+                if abs(s) > 0.88 {
                     s = tanhf(s)
                 }
                 let clamped = max(-1.0, min(1.0, s))
                 sumSquares += clamped * clamped
                 let absVal = abs(clamped)
                 if absVal > peak { peak = absVal }
-                int16Samples[i] = Int16(clamped * 32767.0)
+                let sample = Int16(clamped * 32767.0)
+                monoInt16[i] = sample
+                stereoInt16[i * 2] = sample
+                stereoInt16[i * 2 + 1] = sample
             }
         }
+        stateLock.unlock()
 
         let now = CACurrentMediaTime()
-        if now - lastMeterNotifyTime >= 0.05 { // 20 Hz UI meter updates
+        if now - lastMeterNotifyTime >= 0.05 { // 20 Hz UI VU meter updates
             lastMeterNotifyTime = now
             let rms = sqrtf(sumSquares / Float(max(1, frameCount)))
             let rmsDB = rms > 0.00001 ? 20.0 * log10f(rms) : -90.0
@@ -369,15 +443,23 @@ final class BottomMicAudioEngine {
             onMeterUpdate?(max(-90.0, rmsDB), max(-90.0, peakDB))
         }
 
-        int16Samples.withUnsafeBytes { rawBuf in
-            pcmAccumulator.append(contentsOf: rawBuf)
+        // 1. Direct host-timestamped Dual-Mono Stereo buffer for 0ms lip-sync Vlog AVAssetWriter
+        if let vlogCallback = onVlogAudioBuffer {
+            let stereoData = stereoInt16.withUnsafeBytes { Data($0) }
+            vlogCallback(stereoData, frameCount, hostCMTime)
         }
 
-        let tsMs = UInt32((now - startTime) * 1000.0)
-        while pcmAccumulator.count >= chunkBytes {
-            let chunk = Data(pcmAccumulator.prefix(chunkBytes))
-            pcmAccumulator.removeFirst(chunkBytes)
-            onAudioPCM?(chunk, tsMs)
+        // 2. Fixed 20ms Mono Int16 chunks for PC Webcam streaming
+        if let streamCallback = onAudioPCM {
+            monoInt16.withUnsafeBytes { rawBuf in
+                pcmAccumulator.append(contentsOf: rawBuf)
+            }
+            let tsMs = UInt32((now - startTime) * 1000.0)
+            while pcmAccumulator.count >= chunkBytes {
+                let chunk = Data(pcmAccumulator.prefix(chunkBytes))
+                pcmAccumulator.removeFirst(chunkBytes)
+                streamCallback(chunk, tsMs)
+            }
         }
     }
 
@@ -390,10 +472,10 @@ final class BottomMicAudioEngine {
             guard let self else { return }
             self.audioQueue.asyncAfter(deadline: .now() + 0.15) {
                 if self.isRunning {
-                    let sources = self.applyPreferredBottomMicLocked()
+                    let sources = self.applyPreferredMicLocked()
                     let snap = self.readCurrentDiagnosticsLocked(
                         availableSources: sources,
-                        statusMessage: "Đã tự động giữ lại mic dưới sau thay đổi tuyến âm thanh"
+                        statusMessage: "Đã tự động giữ lại micro đã chọn"
                     )
                     DispatchQueue.main.async {
                         self.onDiagnosticsChanged?(snap)

@@ -3,9 +3,21 @@ import CoreMedia
 import CoreVideo
 import Foundation
 
-/// Video-only AVCaptureSession engine.
+struct CameraHardwareStatus {
+    let activeWidth: Int32
+    let activeHeight: Int32
+    let activeFPS: Int
+    let activeStabilization: String
+    let activeVideoHDR: Bool
+    let hasTelephoto: Bool
+}
+
+/// Video-only AVCaptureSession engine supporting BOTH ultra-low-latency PC Webcam streaming
+/// AND maximum-quality iPhone XS Max 4K60 / 4K30 / 4K24 Vlog recording with Cinematic Stabilization,
+/// Extended Dynamic Range HDR (<= 30fps), White Balance presets, and Smooth Ramp Zoom.
+///
 /// Deliberately NEVER attaches any audio input and disables application audio session management
-/// so iOS never overrides BottomMicAudioEngine's bottom microphone routing when switching cameras.
+/// so iOS never overrides BottomMicAudioEngine's Bottom/Back microphone routing when switching cameras.
 final class CameraCaptureEngine: NSObject {
     let session = AVCaptureSession()
 
@@ -25,9 +37,13 @@ final class CameraCaptureEngine: NSObject {
     private var exposureBias: Float = 0.0
     private var zoomFactor: Float = 1.0
     private var torchLevel: Float = 0.0
+    private var stabilization: StabilizationOption = .off
+    private var videoHDRRequested: Bool = false
+    private var whiteBalancePreset: WhiteBalancePreset = .auto
 
     var onVideoFrame: ((CVPixelBuffer, CMTime) -> Void)?
-    var onLensAvailability: ((Bool) -> Void)? // hasTelephoto
+    var onVideoSampleBuffer: ((CMSampleBuffer) -> Void)?
+    var onHardwareStatusChanged: ((CameraHardwareStatus) -> Void)?
 
     override init() {
         super.init()
@@ -41,7 +57,9 @@ final class CameraCaptureEngine: NSObject {
         resolution: VideoResolution,
         fps: Int,
         orientation: StreamOrientation,
-        mirrored: Bool
+        mirrored: Bool,
+        stabilization: StabilizationOption,
+        videoHDR: Bool
     ) {
         sessionQueue.async { [weak self] in
             guard let self else { return }
@@ -50,11 +68,8 @@ final class CameraCaptureEngine: NSObject {
             self.fps = fps
             self.orientation = orientation
             self.mirrored = mirrored
-
-            let hasTele = AVCaptureDevice.default(.builtInTelephotoCamera, for: .video, position: .back) != nil
-            DispatchQueue.main.async {
-                self.onLensAvailability?(hasTele)
-            }
+            self.stabilization = stabilization
+            self.videoHDRRequested = videoHDR
 
             self.configureSessionLocked()
             if !self.session.isRunning {
@@ -72,6 +87,36 @@ final class CameraCaptureEngine: NSObject {
         }
     }
 
+    func reconfigurePipeline(
+        lens: CameraLens,
+        resolution: VideoResolution,
+        fps: Int,
+        orientation: StreamOrientation,
+        mirrored: Bool,
+        stabilization: StabilizationOption,
+        videoHDR: Bool
+    ) {
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            let lensChanged = (self.lens != lens)
+            self.lens = lens
+            self.resolution = resolution
+            self.fps = fps
+            self.orientation = orientation
+            self.mirrored = mirrored
+            self.stabilization = stabilization
+            self.videoHDRRequested = videoHDR
+            if lensChanged {
+                self.zoomFactor = 1.0
+                self.exposureBias = 0.0
+                self.afAeLocked = false
+                self.torchLevel = 0.0
+                self.whiteBalancePreset = .auto
+            }
+            self.configureSessionLocked()
+        }
+    }
+
     func setLens(_ newLens: CameraLens) {
         sessionQueue.async { [weak self] in
             guard let self, self.lens != newLens else { return }
@@ -80,6 +125,7 @@ final class CameraCaptureEngine: NSObject {
             self.exposureBias = 0.0
             self.afAeLocked = false
             self.torchLevel = 0.0
+            self.whiteBalancePreset = .auto
             self.configureSessionLocked()
         }
     }
@@ -89,6 +135,23 @@ final class CameraCaptureEngine: NSObject {
             guard let self else { return }
             self.resolution = newRes
             self.fps = newFPS
+            self.configureSessionLocked()
+        }
+    }
+
+    func setStabilization(_ mode: StabilizationOption) {
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            self.stabilization = mode
+            self.applyConnectionSettingsLocked()
+            self.publishHardwareStatusLocked()
+        }
+    }
+
+    func setVideoHDR(_ enabled: Bool) {
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            self.videoHDRRequested = enabled
             self.configureSessionLocked()
         }
     }
@@ -122,8 +185,20 @@ final class CameraCaptureEngine: NSObject {
                 } else {
                     if device.isFocusModeSupported(.continuousAutoFocus) { device.focusMode = .continuousAutoFocus }
                     if device.isExposureModeSupported(.continuousAutoExposure) { device.exposureMode = .continuousAutoExposure }
-                    if device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) { device.whiteBalanceMode = .continuousAutoWhiteBalance }
+                    self.applyWhiteBalanceLocked(device: device)
                 }
+                device.unlockForConfiguration()
+            } catch {}
+        }
+    }
+
+    func setWhiteBalance(_ preset: WhiteBalancePreset) {
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.currentDevice else { return }
+            self.whiteBalancePreset = preset
+            do {
+                try device.lockForConfiguration()
+                self.applyWhiteBalanceLocked(device: device)
                 device.unlockForConfiguration()
             } catch {}
         }
@@ -160,15 +235,22 @@ final class CameraCaptureEngine: NSObject {
         }
     }
 
-    func setZoom(_ factor: Float) {
+    func setZoom(_ factor: Float, smooth: Bool = false) {
         sessionQueue.async { [weak self] in
             guard let self, let device = self.currentDevice else { return }
-            let maxZoom = min(Float(device.activeFormat.videoMaxZoomFactor), 5.0)
+            let maxZoom = min(Float(device.activeFormat.videoMaxZoomFactor), 6.0)
             let clamped = max(1.0, min(maxZoom, factor))
             self.zoomFactor = clamped
             do {
                 try device.lockForConfiguration()
-                device.videoZoomFactor = CGFloat(clamped)
+                if smooth {
+                    device.ramp(toVideoZoomFactor: CGFloat(clamped), withRate: 3.0)
+                } else {
+                    if device.isRampingVideoZoom {
+                        device.cancelVideoZoomRamp()
+                    }
+                    device.videoZoomFactor = CGFloat(clamped)
+                }
                 device.unlockForConfiguration()
             } catch {}
         }
@@ -240,14 +322,15 @@ final class CameraCaptureEngine: NSObject {
         configureFormatAndFrameRateLocked(device: device)
         applyConnectionSettingsLocked()
         session.commitConfiguration()
+        publishHardwareStatusLocked()
     }
 
     private func configureFormatAndFrameRateLocked(device: AVCaptureDevice) {
         let targetW = resolution.landscapeWidth
         let targetH = resolution.landscapeHeight
         let targetFPS = Double(fps)
+        let wantHDR = videoHDRRequested && (fps <= 30)
 
-        // Pick best matching native format supporting requested resolution and FPS
         let matchingFormats = device.formats.filter { fmt in
             let dims = CMVideoFormatDescriptionGetDimensions(fmt.formatDescription)
             let supportsFPS = fmt.videoSupportedFrameRateRanges.contains { range in
@@ -256,23 +339,46 @@ final class CameraCaptureEngine: NSObject {
             return dims.width == targetW && dims.height == targetH && supportsFPS
         }
 
-        // Prefer 420f (Full Range YUV) for crisp colors and fast VideoToolbox encoding
-        let chosenFormat = matchingFormats.first { fmt in
-            CMFormatDescriptionGetMediaSubType(fmt.formatDescription) == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
-        } ?? matchingFormats.first ?? device.formats.first { fmt in
-            let dims = CMVideoFormatDescriptionGetDimensions(fmt.formatDescription)
-            return dims.width == targetW && dims.height == targetH
+        // Rank matching formats: prefer HDR (when <=30fps & requested) + 420f full range + cinematic stabilization support
+        let ranked = matchingFormats.sorted { a, b in
+            let aScore = formatScore(a, wantHDR: wantHDR)
+            let bScore = formatScore(b, wantHDR: wantHDR)
+            return aScore > bScore
         }
+
+        // Graceful fallback (e.g., front camera on XS Max tops out at 1080p60 instead of 4K)
+        let chosenFormat = ranked.first ?? device.formats
+            .filter { fmt in
+                let dims = CMVideoFormatDescriptionGetDimensions(fmt.formatDescription)
+                return dims.width <= targetW && dims.height <= targetH &&
+                    fmt.videoSupportedFrameRateRanges.contains(where: { $0.maxFrameRate >= targetFPS })
+            }
+            .sorted { a, b in
+                let da = CMVideoFormatDescriptionGetDimensions(a.formatDescription)
+                let db = CMVideoFormatDescriptionGetDimensions(b.formatDescription)
+                if da.width != db.width { return da.width > db.width }
+                return formatScore(a, wantHDR: wantHDR) > formatScore(b, wantHDR: wantHDR)
+            }
+            .first
 
         do {
             try device.lockForConfiguration()
             if let fmt = chosenFormat {
                 device.activeFormat = fmt
                 let maxSupported = fmt.videoSupportedFrameRateRanges.map { $0.maxFrameRate }.max() ?? 30.0
-                let effectiveFPS = min(targetFPS, maxSupported)
-                let frameDuration = CMTime(value: 1, timescale: CMTimeScale(effectiveFPS))
+                let minSupported = fmt.videoSupportedFrameRateRanges.map { $0.minFrameRate }.min() ?? 15.0
+                let effectiveFPS = max(minSupported, min(targetFPS, maxSupported))
+                let frameDuration = CMTime(value: 1, timescale: CMTimeScale(round(effectiveFPS)))
                 device.activeVideoMinFrameDuration = frameDuration
                 device.activeVideoMaxFrameDuration = frameDuration
+
+                if fmt.isVideoHDRSupported {
+                    device.automaticallyAdjustsVideoHDREnabled = false
+                    device.isVideoHDREnabled = wantHDR
+                } else {
+                    device.automaticallyAdjustsVideoHDREnabled = false
+                    device.isVideoHDREnabled = false
+                }
             }
             if device.isLowLightBoostSupported {
                 device.automaticallyEnablesLowLightBoostWhenAvailable = true
@@ -283,11 +389,54 @@ final class CameraCaptureEngine: NSObject {
             if device.isExposureModeSupported(.continuousAutoExposure) {
                 device.exposureMode = afAeLocked ? .locked : .continuousAutoExposure
             }
-            if device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
-                device.whiteBalanceMode = afAeLocked ? .locked : .continuousAutoWhiteBalance
-            }
+            applyWhiteBalanceLocked(device: device)
             device.unlockForConfiguration()
         } catch {}
+    }
+
+    private func formatScore(_ fmt: AVCaptureDevice.Format, wantHDR: Bool) -> Int {
+        var score = 0
+        if CMFormatDescriptionGetMediaSubType(fmt.formatDescription) == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange {
+            score += 10
+        }
+        if wantHDR && fmt.isVideoHDRSupported {
+            score += 20
+        }
+        if stabilization != .off {
+            if fmt.isVideoStabilizationModeSupported(.cinematicExtended) {
+                score += 8
+            } else if fmt.isVideoStabilizationModeSupported(.cinematic) {
+                score += 5
+            } else if fmt.isVideoStabilizationModeSupported(.standard) {
+                score += 2
+            }
+        }
+        return score
+    }
+
+    private func applyWhiteBalanceLocked(device: AVCaptureDevice) {
+        switch whiteBalancePreset {
+        case .auto:
+            if device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
+                device.whiteBalanceMode = .continuousAutoWhiteBalance
+            }
+        case .locked:
+            if device.isWhiteBalanceModeSupported(.locked) {
+                device.whiteBalanceMode = .locked
+            }
+        case .daylight, .cloudy, .tungsten:
+            guard let kelvin = whiteBalancePreset.kelvin,
+                  device.isWhiteBalanceModeSupported(.locked) else { return }
+            let tempTint = AVCaptureDevice.WhiteBalanceTemperatureAndTintValues(temperature: kelvin, tint: 0)
+            let rawGains = device.deviceWhiteBalanceGains(for: tempTint)
+            let maxG = max(1.0, device.maxWhiteBalanceGain)
+            let clamped = AVCaptureDevice.WhiteBalanceGains(
+                redGain: min(max(rawGains.redGain, 1.0), maxG),
+                greenGain: min(max(rawGains.greenGain, 1.0), maxG),
+                blueGain: min(max(rawGains.blueGain, 1.0), maxG)
+            )
+            device.setWhiteBalanceModeLocked(with: clamped, completionHandler: nil)
+        }
     }
 
     private func applyConnectionSettingsLocked() {
@@ -298,13 +447,11 @@ final class CameraCaptureEngine: NSObject {
             if connection.isVideoRotationAngleSupported(angle) {
                 connection.videoRotationAngle = angle
             }
-        } else {
-            if connection.isVideoOrientationSupported {
-                switch orientation {
-                case .landscapePortRight: connection.videoOrientation = .landscapeLeft
-                case .landscapePortLeft: connection.videoOrientation = .landscapeRight
-                case .portrait: connection.videoOrientation = .portrait
-                }
+        } else if connection.isVideoOrientationSupported {
+            switch orientation {
+            case .landscapePortRight: connection.videoOrientation = .landscapeLeft
+            case .landscapePortLeft: connection.videoOrientation = .landscapeRight
+            case .portrait: connection.videoOrientation = .portrait
             }
         }
 
@@ -313,9 +460,59 @@ final class CameraCaptureEngine: NSObject {
             connection.isVideoMirrored = mirrored
         }
 
-        if connection.isVideoStabilizationSupported {
-            // Keep stabilization off for zero extra frame latency
-            connection.preferredVideoStabilizationMode = .off
+        if connection.isVideoStabilizationSupported, let device = currentDevice {
+            let desiredMode = resolveBestSupportedStabilization(requested: stabilization, format: device.activeFormat)
+            connection.preferredVideoStabilizationMode = desiredMode
+        }
+    }
+
+    private func resolveBestSupportedStabilization(
+        requested: StabilizationOption,
+        format: AVCaptureDevice.Format
+    ) -> AVCaptureVideoStabilizationMode {
+        switch requested {
+        case .off:
+            return .off
+        case .standard:
+            return format.isVideoStabilizationModeSupported(.standard) ? .standard : .off
+        case .cinematic:
+            if format.isVideoStabilizationModeSupported(.cinematic) { return .cinematic }
+            if format.isVideoStabilizationModeSupported(.standard) { return .standard }
+            return .off
+        case .cinematicExtended:
+            if format.isVideoStabilizationModeSupported(.cinematicExtended) { return .cinematicExtended }
+            if format.isVideoStabilizationModeSupported(.cinematic) { return .cinematic }
+            if format.isVideoStabilizationModeSupported(.standard) { return .standard }
+            return .off
+        }
+    }
+
+    private func publishHardwareStatusLocked() {
+        let hasTele = AVCaptureDevice.default(.builtInTelephotoCamera, for: .video, position: .back) != nil
+        guard let device = currentDevice else { return }
+        let dims = CMVideoFormatDescriptionGetDimensions(device.activeFormat.formatDescription)
+        let dur = device.activeVideoMinFrameDuration
+        let actualFPS = (dur.seconds > 0) ? Int(round(1.0 / dur.seconds)) : fps
+        let activeStabMode = videoOutput.connection(with: .video)?.activeVideoStabilizationMode ?? .off
+        let stabLabel: String
+        switch activeStabMode {
+        case .cinematicExtended: stabLabel = "Siêu mượt"
+        case .cinematic: stabLabel = "Điện ảnh"
+        case .standard: stabLabel = "Chuẩn (OIS)"
+        case .auto: stabLabel = "Tự động"
+        default: stabLabel = "Tắt (OIS quang)"
+        }
+
+        let status = CameraHardwareStatus(
+            activeWidth: dims.width,
+            activeHeight: dims.height,
+            activeFPS: actualFPS,
+            activeStabilization: stabLabel,
+            activeVideoHDR: device.isVideoHDREnabled,
+            hasTelephoto: hasTele
+        )
+        DispatchQueue.main.async { [weak self] in
+            self?.onHardwareStatusChanged?(status)
         }
     }
 }
@@ -326,8 +523,10 @@ extension CameraCaptureEngine: AVCaptureVideoDataOutputSampleBufferDelegate {
         didOutput sampleBuffer: CMSampleBuffer,
         from connection: AVCaptureConnection
     ) {
-        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-        onVideoFrame?(pixelBuffer, pts)
+        onVideoSampleBuffer?(sampleBuffer)
+        if let onVideoFrame, let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) {
+            let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+            onVideoFrame(pixelBuffer, pts)
+        }
     }
 }

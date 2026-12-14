@@ -28,6 +28,10 @@
 	<string>BottomMicCam cần quyền truy cập Micro để ép thu đúng micro phía dưới chân sạc và truyền sang máy tính.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>BottomMicCam cần quyền mạng cục bộ để phát hiện máy tính và truyền hình ảnh/âm thanh qua Wi-Fi hoặc USB.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>BottomMicCam cần quyền lưu video Vlog 4K vào Thư viện Ảnh của bạn.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>BottomMicCam cần quyền truy cập Thư viện Ảnh để lưu và quản lý video Vlog đã quay.</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_bottommiccam._tcp</string>

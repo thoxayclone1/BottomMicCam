@@ -7,6 +7,19 @@ private final class StreamMetricsCounter {
     private let lock = NSLock()
     private var frameCount: Int = 0
     private var byteCount: Int = 0
+    private var streamingEnabled: Bool = true
+
+    func setStreamingEnabled(_ enabled: Bool) {
+        lock.lock()
+        streamingEnabled = enabled
+        lock.unlock()
+    }
+
+    func isStreamingEnabled() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return streamingEnabled
+    }
 
     func addFrame() {
         lock.lock()
@@ -32,6 +45,9 @@ private final class StreamMetricsCounter {
 
 @MainActor
 final class AppController: ObservableObject {
+    // App Mode: Webcam PC vs Pro 4K Vlog
+    @Published var appMode: AppMode = .webcam
+
     // Camera settings
     @Published var selectedLens: CameraLens = .backWide
     @Published var hasTelephoto: Bool = true
@@ -44,20 +60,49 @@ final class AppController: ObservableObject {
     @Published var exposureBias: Float = 0.0
     @Published var zoomFactor: Float = 1.0
     @Published var torchLevel: Float = 0.0
+    @Published var whiteBalance: WhiteBalancePreset = .auto
+
+    // Vlog-specific Pro camera & recording settings
+    @Published var vlogResolution: VideoResolution = .p2160
+    @Published var vlogFPS: Int = 30
+    @Published var vlogCodec: VlogCodec = .hevc
+    @Published var vlogQuality: VlogQualityTier = .high
+    @Published var vlogStabilization: StabilizationOption = .cinematic
+    @Published var vlogVideoHDR: Bool = true
+    @Published var vlogCountdownSeconds: Int = 0 // 0, 3, or 5
+    @Published var showGrid: Bool = true
+    @Published var showHorizonLevel: Bool = true
+
+    // Live Vlog Recording state
+    @Published var isRecordingVlog: Bool = false
+    @Published var countdownRemaining: Int = 0
+    @Published var recordingDurationSec: Double = 0.0
+    @Published var recordingSizeMB: Double = 0.0
+    @Published var freeStorageGB: Double = 0.0
+    @Published var lastRecordedURL: URL? = nil
+    @Published var toastMessage: String? = nil
+    @Published var toastIsError: Bool = false
+
+    // Actual hardware readback
+    @Published var activeHardwareResText: String = "1080p 30fps"
+    @Published var activeStabilizationText: String = "Tắt"
+    @Published var activeHDRText: String = "SDR"
 
     // Audio settings & diagnostics
     @Published var audioPreset: AudioSessionPreset = .measurement
+    @Published var windFilter: WindFilterMode = .off
     @Published var micGainDB: Float = 6.0
     @Published var micMuted: Bool = false
     @Published var micLevelDB: Float = -90.0
     @Published var micPeakDB: Float = -90.0
+    @Published var isMicClipping: Bool = false
     @Published var availableMics: [MicSourceInfo] = []
     @Published var activeMicName: String = "Đang khởi tạo..."
     @Published var activeMicOrientation: String = "-"
     @Published var activeMicLocation: String = "-"
     @Published var audioStatusNote: String = "Đang khóa Mic chân sạc..."
 
-    // Connection & system health
+    // Connection & system health (Webcam PC mode)
     @Published var isConnected: Bool = false
     @Published var listenerReady: Bool = false
     @Published var listenerStatusText: String = "Đang mở TCP..."
@@ -74,16 +119,25 @@ final class AppController: ObservableObject {
     @Published var permissionError: String?
 
     let cameraEngine = CameraCaptureEngine()
+    let horizonMonitor = HorizonLevelMonitor()
     private let audioEngine = BottomMicAudioEngine()
     private let encoder = H264HardwareEncoder()
     private let server = StreamServer()
+    private let vlogRecorder = VlogRecorder()
 
     private var statsTimer: Timer?
+    private var countdownTimer: Timer?
+    private var toastHideTask: Task<Void, Never>?
     private let metrics = StreamMetricsCounter()
     private var isStarted = false
 
+    // Remember webcam settings when switching to Vlog and back
+    private var savedWebcamResolution: VideoResolution = .p1080
+    private var savedWebcamFPS: Int = 30
+
     init() {
         UIDevice.current.isBatteryMonitoringEnabled = true
+        freeStorageGB = VlogRecorder.freeStorageGB()
         updateSystemMetrics()
         wireEngines()
     }
@@ -113,9 +167,11 @@ final class AppController: ObservableObject {
 
     private func launchPipelines() {
         wifiIP = StreamServer.getWiFiIPAddress() ?? "Chỉ USB (Chưa kết nối Wi-Fi)"
+        freeStorageGB = VlogRecorder.freeStorageGB()
         encoder.updateParameters(fps: targetFPS, bitrateMbps: bitrateMbps)
         audioEngine.setGainDB(micGainDB)
         audioEngine.setMuted(micMuted)
+        audioEngine.setWindFilter(windFilter)
         audioEngine.setAudioPreset(audioPreset)
 
         // Start audio first, then video-only capture session, then re-verify bottom mic lock
@@ -125,36 +181,54 @@ final class AppController: ObservableObject {
             resolution: resolution,
             fps: targetFPS,
             orientation: orientation,
-            mirrored: mirrored
+            mirrored: mirrored,
+            stabilization: .off,
+            videoHDR: false
         )
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-            self?.audioEngine.reassertBottomMic()
+            self?.audioEngine.reassertPreferredMic()
         }
 
         server.start(deviceName: UIDevice.current.name)
 
         statsTimer?.invalidate()
-        statsTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+        statsTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             Task { @MainActor in
-                self?.tickEverySecond()
+                self?.tickHalfSecond()
             }
         }
     }
 
+    private var halfSecondFlip = false
+
     private func wireEngines() {
         let encoderRef = self.encoder
         let serverRef = self.server
+        let recorderRef = self.vlogRecorder
         let metricsRef = self.metrics
 
-        cameraEngine.onLensAvailability = { [weak self] hasTele in
+        cameraEngine.onHardwareStatusChanged = { [weak self] hw in
             Task { @MainActor in
-                self?.hasTelephoto = hasTele
+                guard let self else { return }
+                self.hasTelephoto = hw.hasTelephoto
+                let resTag = hw.activeWidth >= 3800 ? "4K" : (hw.activeWidth >= 1900 ? "1080p" : "720p")
+                self.activeHardwareResText = "\(resTag) \(hw.activeFPS)fps"
+                self.activeStabilizationText = hw.activeStabilization
+                self.activeHDRText = hw.activeVideoHDR ? "HDR" : "SDR"
+            }
+        }
+
+        cameraEngine.onVideoSampleBuffer = { sampleBuffer in
+            if recorderRef.isRecording {
+                recorderRef.appendVideo(sampleBuffer)
             }
         }
 
         cameraEngine.onVideoFrame = { pixelBuffer, pts in
-            encoderRef.encode(pixelBuffer: pixelBuffer, presentationTimeStamp: pts)
+            if metricsRef.isStreamingEnabled() {
+                encoderRef.encode(pixelBuffer: pixelBuffer, presentationTimeStamp: pts)
+            }
         }
 
         encoder.onEncodedFrame = { annexB, isKeyframe, tsMs in
@@ -163,13 +237,23 @@ final class AppController: ObservableObject {
         }
 
         audioEngine.onAudioPCM = { pcm, tsMs in
-            serverRef.sendAudio(pcmData: pcm, timestampMs: tsMs)
+            if metricsRef.isStreamingEnabled() {
+                serverRef.sendAudio(pcmData: pcm, timestampMs: tsMs)
+            }
+        }
+
+        audioEngine.onVlogAudioBuffer = { stereoPCM, frameCount, hostPTS in
+            if recorderRef.isRecording {
+                recorderRef.appendAudio(stereoInt16Data: stereoPCM, frameCount: frameCount, hostPTS: hostPTS)
+            }
         }
 
         audioEngine.onMeterUpdate = { [weak self] rmsDB, peakDB in
             Task { @MainActor in
-                self?.micLevelDB = rmsDB
-                self?.micPeakDB = peakDB
+                guard let self else { return }
+                self.micLevelDB = rmsDB
+                self.micPeakDB = peakDB
+                self.isMicClipping = (peakDB >= -1.0)
             }
         }
 
@@ -181,6 +265,32 @@ final class AppController: ObservableObject {
                 self.activeMicOrientation = snap.activeOrientation
                 self.activeMicLocation = snap.activeLocation
                 self.audioStatusNote = snap.statusMessage
+            }
+        }
+
+        vlogRecorder.onRecordingProgress = { [weak self] dur, mb in
+            Task { @MainActor in
+                guard let self else { return }
+                self.recordingDurationSec = dur
+                self.recordingSizeMB = mb
+            }
+        }
+
+        vlogRecorder.onRecordingFinished = { [weak self] result in
+            Task { @MainActor in
+                guard let self else { return }
+                self.isRecordingVlog = false
+                self.lastRecordedURL = result.localURL
+                self.freeStorageGB = VlogRecorder.freeStorageGB()
+                self.showToast(result.message, isError: !result.savedToPhotos)
+            }
+        }
+
+        vlogRecorder.onRecordingError = { [weak self] err in
+            Task { @MainActor in
+                guard let self else { return }
+                self.isRecordingVlog = false
+                self.showToast(err, isError: true)
             }
         }
 
@@ -220,14 +330,186 @@ final class AppController: ObservableObject {
         }
     }
 
-    // MARK: - User & Remote Actions
+    // MARK: - Mode Switching (Webcam PC <-> Quay Vlog)
+
+    func switchAppMode(_ newMode: AppMode) {
+        guard newMode != appMode else { return }
+        if isRecordingVlog {
+            stopVlogRecording()
+        }
+        cancelCountdown()
+
+        if newMode == .vlog {
+            savedWebcamResolution = resolution
+            savedWebcamFPS = targetFPS
+            appMode = .vlog
+            blackoutMode = false
+            metrics.setStreamingEnabled(false)
+            if showHorizonLevel { horizonMonitor.start() }
+
+            // Auto-configure rear camera max quality when entering Vlog mode
+            if selectedLens == .front {
+                selectedLens = .backWide
+                mirrored = false
+            }
+            if windFilter == .off {
+                setWindFilter(.low80)
+            }
+            resolution = vlogResolution
+            targetFPS = vlogFPS
+            freeStorageGB = VlogRecorder.freeStorageGB()
+            cameraEngine.reconfigurePipeline(
+                lens: selectedLens,
+                resolution: vlogResolution,
+                fps: vlogFPS,
+                orientation: orientation,
+                mirrored: mirrored,
+                stabilization: vlogStabilization,
+                videoHDR: vlogVideoHDR
+            )
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+                self?.audioEngine.reassertPreferredMic()
+            }
+        } else {
+            appMode = .webcam
+            horizonMonitor.stop()
+            metrics.setStreamingEnabled(true)
+            resolution = savedWebcamResolution
+            targetFPS = savedWebcamFPS
+            cameraEngine.reconfigurePipeline(
+                lens: selectedLens,
+                resolution: resolution,
+                fps: targetFPS,
+                orientation: orientation,
+                mirrored: mirrored,
+                stabilization: .off,
+                videoHDR: false
+            )
+            encoder.updateParameters(fps: targetFPS, bitrateMbps: bitrateMbps)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+                self?.audioEngine.reassertPreferredMic()
+            }
+            pushStatusToPC()
+        }
+    }
+
+    // MARK: - Vlog Recording Actions
+
+    func toggleVlogRecording() {
+        if isRecordingVlog {
+            stopVlogRecording()
+            return
+        }
+        if countdownRemaining > 0 {
+            cancelCountdown()
+            return
+        }
+        if vlogCountdownSeconds > 0 {
+            startCountdownThenRecord(seconds: vlogCountdownSeconds)
+        } else {
+            beginVlogRecordingNow()
+        }
+    }
+
+    private func startCountdownThenRecord(seconds: Int) {
+        countdownRemaining = seconds
+        countdownTimer?.invalidate()
+        countdownTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] timer in
+            Task { @MainActor in
+                guard let self else {
+                    timer.invalidate()
+                    return
+                }
+                self.countdownRemaining -= 1
+                if self.countdownRemaining <= 0 {
+                    timer.invalidate()
+                    self.countdownTimer = nil
+                    self.beginVlogRecordingNow()
+                }
+            }
+        }
+    }
+
+    private func cancelCountdown() {
+        countdownTimer?.invalidate()
+        countdownTimer = nil
+        countdownRemaining = 0
+    }
+
+    private func beginVlogRecordingNow() {
+        recordingDurationSec = 0
+        recordingSizeMB = 0
+        isRecordingVlog = true
+        // Subtle haptic feedback on start
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        vlogRecorder.startRecording(
+            resolution: vlogResolution,
+            fps: vlogFPS,
+            codec: vlogCodec,
+            quality: vlogQuality
+        )
+    }
+
+    func stopVlogRecording() {
+        guard isRecordingVlog else { return }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        vlogRecorder.stopRecording()
+    }
+
+    func setVlogResolutionAndFPS(resolution newRes: VideoResolution, fps newFPS: Int) {
+        guard !isRecordingVlog else { return }
+        vlogResolution = newRes
+        vlogFPS = newFPS
+        resolution = newRes
+        targetFPS = newFPS
+        cameraEngine.setResolution(newRes, fps: newFPS)
+    }
+
+    func setVlogStabilization(_ mode: StabilizationOption) {
+        guard !isRecordingVlog else { return }
+        vlogStabilization = mode
+        if appMode == .vlog {
+            cameraEngine.setStabilization(mode)
+        }
+    }
+
+    func setVlogVideoHDR(_ enabled: Bool) {
+        guard !isRecordingVlog else { return }
+        vlogVideoHDR = enabled
+        if appMode == .vlog {
+            cameraEngine.setVideoHDR(enabled)
+        }
+    }
+
+    func toggleHorizonLevel() {
+        showHorizonLevel.toggle()
+        if showHorizonLevel && appMode == .vlog {
+            horizonMonitor.start()
+        } else {
+            horizonMonitor.stop()
+        }
+    }
+
+    func setWhiteBalance(_ preset: WhiteBalancePreset) {
+        whiteBalance = preset
+        cameraEngine.setWhiteBalance(preset)
+    }
+
+    func setWindFilter(_ mode: WindFilterMode) {
+        windFilter = mode
+        audioEngine.setWindFilter(mode)
+    }
+
+    // MARK: - Shared Camera & Mic Actions
 
     func selectLens(_ lens: CameraLens) {
+        guard !isRecordingVlog else { return }
         selectedLens = lens
         zoomFactor = 1.0
         exposureBias = 0.0
         afAeLocked = false
         torchLevel = 0.0
+        whiteBalance = .auto
         if lens == .front {
             mirrored = true
             cameraEngine.setMirrored(true)
@@ -236,16 +518,24 @@ final class AppController: ObservableObject {
             cameraEngine.setMirrored(false)
         }
         cameraEngine.setLens(lens)
-        encoder.requestKeyFrame()
+        if appMode == .webcam {
+            encoder.requestKeyFrame()
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
-            self?.audioEngine.reassertBottomMic()
+            self?.audioEngine.reassertPreferredMic()
         }
         pushStatusToPC()
     }
 
     func setResolutionAndFPS(resolution newRes: VideoResolution, fps newFPS: Int) {
+        if appMode == .vlog {
+            setVlogResolutionAndFPS(resolution: newRes, fps: newFPS)
+            return
+        }
         resolution = newRes
         targetFPS = newFPS
+        savedWebcamResolution = newRes
+        savedWebcamFPS = newFPS
         cameraEngine.setResolution(newRes, fps: newFPS)
         encoder.updateParameters(fps: newFPS, bitrateMbps: bitrateMbps)
         pushStatusToPC()
@@ -258,13 +548,17 @@ final class AppController: ObservableObject {
     }
 
     func setOrientation(_ newOrientation: StreamOrientation) {
+        guard !isRecordingVlog else { return }
         orientation = newOrientation
         cameraEngine.setOrientation(newOrientation)
-        encoder.requestKeyFrame()
+        if appMode == .webcam {
+            encoder.requestKeyFrame()
+        }
         pushStatusToPC()
     }
 
     func toggleMirror() {
+        guard !isRecordingVlog else { return }
         mirrored.toggle()
         cameraEngine.setMirrored(mirrored)
         pushStatusToPC()
@@ -287,9 +581,9 @@ final class AppController: ObservableObject {
         pushStatusToPC()
     }
 
-    func setZoom(_ factor: Float) {
+    func setZoom(_ factor: Float, smooth: Bool = false) {
         zoomFactor = factor
-        cameraEngine.setZoom(factor)
+        cameraEngine.setZoom(factor, smooth: smooth)
         pushStatusToPC()
     }
 
@@ -324,12 +618,32 @@ final class AppController: ObservableObject {
         }
     }
 
+    func selectBackMic() {
+        audioEngine.selectBackMic()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            self?.pushStatusToPC()
+        }
+    }
+
     func toggleBlackout() {
         blackoutMode.toggle()
         pushStatusToPC()
     }
 
+    private func showToast(_ message: String, isError: Bool) {
+        toastMessage = message
+        toastIsError = isError
+        toastHideTask?.cancel()
+        toastHideTask = Task {
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            if !Task.isCancelled {
+                self.toastMessage = nil
+            }
+        }
+    }
+
     private func handleRemoteCommand(_ cmd: ControlCommand) {
+        guard appMode == .webcam else { return }
         switch cmd.action {
         case "switch_camera":
             if let raw = cmd.stringValue, let lens = CameraLens(rawValue: raw) {
@@ -386,10 +700,7 @@ final class AppController: ObservableObject {
         case "lock_bottom_mic":
             selectMicSource(id: nil)
         case "lock_back_mic":
-            audioEngine.selectBackMic()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-                self?.pushStatusToPC()
-            }
+            selectBackMic()
         case "set_blackout":
             if let b = cmd.boolValue {
                 blackoutMode = b
@@ -402,12 +713,20 @@ final class AppController: ObservableObject {
         }
     }
 
-    private func tickEverySecond() {
-        let (frames, bytes) = metrics.consume()
+    private func tickHalfSecond() {
+        if isRecordingVlog {
+            vlogRecorder.pollProgress()
+        }
+        halfSecondFlip.toggle()
+        guard halfSecondFlip else { return }
 
+        let (frames, bytes) = metrics.consume()
         actualFPS = Double(frames)
         actualBitrateMbps = (Double(bytes) * 8.0) / 1_000_000.0
         wifiIP = StreamServer.getWiFiIPAddress() ?? "Chỉ USB (Chưa kết nối Wi-Fi)"
+        if appMode == .vlog {
+            freeStorageGB = VlogRecorder.freeStorageGB()
+        }
         updateSystemMetrics()
         pushStatusToPC()
     }
@@ -416,7 +735,7 @@ final class AppController: ObservableObject {
         switch ProcessInfo.processInfo.thermalState {
         case .nominal: thermalLabel = "Mát"
         case .fair: thermalLabel = "Hơi ấm"
-        case .serious: thermalLabel = "Nóng (nên giảm 720p)"
+        case .serious: thermalLabel = "Nóng"
         case .critical: thermalLabel = "Quá nhiệt!"
         @unknown default: thermalLabel = "Không rõ"
         }
@@ -428,7 +747,7 @@ final class AppController: ObservableObject {
     }
 
     private func pushStatusToPC() {
-        guard isConnected else { return }
+        guard isConnected, appMode == .webcam else { return }
         let payload = StatusPayload(
             deviceName: UIDevice.current.name,
             camera: selectedLens.rawValue,

@@ -35,6 +35,20 @@ enum PacketBuilder {
     }
 }
 
+enum AppMode: String, CaseIterable, Identifiable {
+    case webcam = "webcam"
+    case vlog = "vlog"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .webcam: return "Webcam PC"
+        case .vlog: return "Quay Vlog"
+        }
+    }
+}
+
 enum CameraLens: String, CaseIterable, Codable, Identifiable {
     case front = "front"
     case backWide = "back_wide"
@@ -54,6 +68,7 @@ enum CameraLens: String, CaseIterable, Codable, Identifiable {
 enum VideoResolution: String, CaseIterable, Codable, Identifiable {
     case p720 = "720p"
     case p1080 = "1080p"
+    case p2160 = "4K"
 
     var id: String { rawValue }
 
@@ -61,6 +76,7 @@ enum VideoResolution: String, CaseIterable, Codable, Identifiable {
         switch self {
         case .p720: return 1280
         case .p1080: return 1920
+        case .p2160: return 3840
         }
     }
 
@@ -68,6 +84,128 @@ enum VideoResolution: String, CaseIterable, Codable, Identifiable {
         switch self {
         case .p720: return 720
         case .p1080: return 1080
+        case .p2160: return 2160
+        }
+    }
+}
+
+enum VlogCodec: String, CaseIterable, Codable, Identifiable {
+    case hevc = "hevc"
+    case h264 = "h264"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .hevc: return "HEVC (H.265)"
+        case .h264: return "H.264"
+        }
+    }
+}
+
+enum VlogQualityTier: String, CaseIterable, Codable, Identifiable {
+    case standard = "standard"
+    case high = "high"
+    case pro = "pro"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .standard: return "Chuẩn"
+        case .high: return "Cao"
+        case .pro: return "Siêu nét (Max)"
+        }
+    }
+
+    /// Target bitrate in bits/sec tailored for iPhone XS Max A12 HEVC/H.264
+    func targetBitrate(resolution: VideoResolution, fps: Int, codec: VlogCodec) -> Int {
+        let baseMbps: Double
+        switch (resolution, fps >= 50) {
+        case (.p2160, true):   baseMbps = 50.0  // 4K 60fps
+        case (.p2160, false):  baseMbps = 32.0  // 4K 24/30fps
+        case (.p1080, true):   baseMbps = 22.0  // 1080p 60fps
+        case (.p1080, false):  baseMbps = 14.0  // 1080p 24/30fps
+        case (.p720, true):    baseMbps = 12.0
+        case (.p720, false):   baseMbps = 8.0
+        }
+        let tierMult: Double = switch self {
+        case .standard: 0.85
+        case .high: 1.15
+        case .pro: 1.50
+        }
+        let codecMult: Double = (codec == .h264) ? 1.25 : 1.0
+        return Int(baseMbps * tierMult * codecMult * 1_000_000.0)
+    }
+}
+
+enum StabilizationOption: String, CaseIterable, Codable, Identifiable {
+    case off = "off"
+    case standard = "standard"
+    case cinematic = "cinematic"
+    case cinematicExtended = "cinematic_ext"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .off: return "Tắt"
+        case .standard: return "Chuẩn"
+        case .cinematic: return "Điện ảnh"
+        case .cinematicExtended: return "Siêu mượt"
+        }
+    }
+}
+
+enum WhiteBalancePreset: String, CaseIterable, Codable, Identifiable {
+    case auto = "auto"
+    case locked = "locked"
+    case daylight = "daylight"
+    case cloudy = "cloudy"
+    case tungsten = "tungsten"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .auto: return "Tự động"
+        case .locked: return "Khóa WB"
+        case .daylight: return "Nắng 5600K"
+        case .cloudy: return "Râm 6500K"
+        case .tungsten: return "Đèn 3200K"
+        }
+    }
+
+    var kelvin: Float? {
+        switch self {
+        case .daylight: return 5600
+        case .cloudy: return 6500
+        case .tungsten: return 3200
+        default: return nil
+        }
+    }
+}
+
+enum WindFilterMode: String, CaseIterable, Codable, Identifiable {
+    case off = "off"
+    case low80 = "80hz"
+    case strong120 = "120hz"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .off: return "Tắt"
+        case .low80: return "80Hz (Nhẹ)"
+        case .strong120: return "120Hz (Gió)"
+        }
+    }
+
+    var cutoffHz: Double {
+        switch self {
+        case .off: return 0
+        case .low80: return 80
+        case .strong120: return 120
         }
     }
 }
