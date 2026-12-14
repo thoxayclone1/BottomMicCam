@@ -1,6 +1,7 @@
 # Build artifacts & OS files
 ios/build/
 ios/BottomMicCam.xcodeproj/
+dist/
 *.ipa
 *.xcarchive
 .DS_Store
