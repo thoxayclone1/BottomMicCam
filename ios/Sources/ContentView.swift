@@ -119,14 +119,15 @@ struct ContentView: View {
                 .background(.ultraThinMaterial, in: Capsule())
             }
 
-            // Second row: Wi-Fi IP + Live Bottom Mic Indicator + VU Bar
+            // Second row: Wi-Fi IP + TCP Ready Status + Live Bottom Mic Indicator + VU Bar
             HStack(spacing: 8) {
                 HStack(spacing: 4) {
                     Image(systemName: "wifi")
                         .font(.caption2)
-                        .foregroundColor(.cyan)
-                    Text("\(controller.wifiIP):\(StreamConstants.tcpPort)")
+                        .foregroundColor(controller.listenerReady ? .cyan : .orange)
+                    Text("\(controller.wifiIP):\(StreamConstants.tcpPort) • \(controller.listenerStatusText)")
                         .font(.caption2.monospaced())
+                        .foregroundColor(controller.listenerReady ? .white : .orange)
                         .lineLimit(1)
                 }
                 .padding(.horizontal, 8)

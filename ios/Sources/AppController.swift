@@ -59,6 +59,8 @@ final class AppController: ObservableObject {
 
     // Connection & system health
     @Published var isConnected: Bool = false
+    @Published var listenerReady: Bool = false
+    @Published var listenerStatusText: String = "Đang mở TCP..."
     @Published var peerDescription: String = "Chờ kết nối PC..."
     @Published var connectionKind: String = "none"
     @Published var wifiIP: String = "Chưa có Wi-Fi"
@@ -196,6 +198,14 @@ final class AppController: ObservableObject {
                     self.encoder.requestKeyFrame()
                     self.pushStatusToPC()
                 }
+            }
+        }
+
+        server.onListenerStateChanged = { [weak self] ready, text in
+            Task { @MainActor in
+                guard let self else { return }
+                self.listenerReady = ready
+                self.listenerStatusText = text
             }
         }
 
@@ -375,6 +385,11 @@ final class AppController: ObservableObject {
             selectMicSource(id: cmd.intValue)
         case "lock_bottom_mic":
             selectMicSource(id: nil)
+        case "lock_back_mic":
+            audioEngine.selectBackMic()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                self?.pushStatusToPC()
+            }
         case "set_blackout":
             if let b = cmd.boolValue {
                 blackoutMode = b

@@ -85,6 +85,20 @@ final class BottomMicAudioEngine {
         }
     }
 
+    func selectBackMic() {
+        audioQueue.async { [weak self] in
+            guard let self else { return }
+            let session = AVAudioSession.sharedInstance()
+            if let mic = session.availableInputs?.first(where: { $0.portType == .builtInMic }),
+               let back = mic.dataSources?.first(where: { $0.orientation == .back || $0.dataSourceName.lowercased().contains("back") }) {
+                self.forcedDataSourceID = back.dataSourceID.intValue
+                if self.isRunning {
+                    self.restartLocked()
+                }
+            }
+        }
+    }
+
     func start() {
         audioQueue.async { [weak self] in
             guard let self else { return }

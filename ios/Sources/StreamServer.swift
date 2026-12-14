@@ -20,9 +20,11 @@ final class StreamServer {
     private var deviceName: String = "iPhone"
 
     var onClientStateChanged: ((Bool, String, String) -> Void)? // (connected, peerDescription, connectionKind)
+    var onListenerStateChanged: ((Bool, String) -> Void)?      // (ready, statusText)
     var onControlCommand: ((ControlCommand) -> Void)?
     var onRequestKeyFrame: (() -> Void)?
     var onBytesSent: ((Int) -> Void)?
+    private var permissionBrowser: NWBrowser?
 
     deinit {
         stop()
@@ -31,6 +33,7 @@ final class StreamServer {
     func start(deviceName: String) {
         self.deviceName = deviceName
         networkQueue.async { [weak self] in
+            self?.triggerLocalNetworkPermissionLocked()
             self?.startListenerLocked()
             self?.startDiscoveryBeaconLocked()
         }
@@ -40,6 +43,8 @@ final class StreamServer {
         networkQueue.async { [weak self] in
             guard let self else { return }
             self.stopDiscoveryBeaconLocked()
+            self.permissionBrowser?.cancel()
+            self.permissionBrowser = nil
             self.activeConnection?.cancel()
             self.activeConnection = nil
             self.listener?.cancel()
@@ -109,6 +114,19 @@ final class StreamServer {
         }
     }
 
+    /// Triggers iOS 17 Local Network Privacy prompt explicitly via Bonjour browser.
+    private func triggerLocalNetworkPermissionLocked() {
+        permissionBrowser?.cancel()
+        let descriptor = NWBrowser.Descriptor.bonjour(type: "_bottommiccam._tcp", domain: "local.")
+        let browser = NWBrowser(for: descriptor, using: .tcp)
+        browser.start(queue: networkQueue)
+        permissionBrowser = browser
+        networkQueue.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+            self?.permissionBrowser?.cancel()
+            self?.permissionBrowser = nil
+        }
+    }
+
     private func startListenerLocked() {
         listener?.cancel()
 
@@ -122,18 +140,41 @@ final class StreamServer {
 
         guard let port = NWEndpoint.Port(rawValue: StreamConstants.tcpPort),
               let newListener = try? NWListener(using: params, on: port) else {
+            DispatchQueue.main.async { [weak self] in
+                self?.onListenerStateChanged?(false, "Lỗi mở cổng 45888")
+            }
             return
         }
+
+        // Advertising Bonjour service matching Info.plist NSBonjourServices ensures iOS 17 allows LAN traffic
+        newListener.service = NWListener.Service(name: deviceName, type: "_bottommiccam._tcp")
 
         newListener.newConnectionHandler = { [weak self] newConn in
             self?.acceptConnectionLocked(newConn)
         }
 
         newListener.stateUpdateHandler = { [weak self] state in
-            if case .failed = state {
-                self?.networkQueue.asyncAfter(deadline: .now() + 1.0) {
-                    self?.startListenerLocked()
+            guard let self else { return }
+            switch state {
+            case .ready:
+                DispatchQueue.main.async {
+                    self.onListenerStateChanged?(true, "TCP OK")
                 }
+            case .waiting(let err):
+                let msg = "Chờ Mạng cục bộ (\(err.localizedDescription))"
+                DispatchQueue.main.async {
+                    self.onListenerStateChanged?(false, msg)
+                }
+            case .failed(let err):
+                let msg = "Lỗi TCP (\(err.localizedDescription))"
+                DispatchQueue.main.async {
+                    self.onListenerStateChanged?(false, msg)
+                }
+                self.networkQueue.asyncAfter(deadline: .now() + 1.5) {
+                    self.startListenerLocked()
+                }
+            default:
+                break
             }
         }
 

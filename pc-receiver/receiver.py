@@ -450,11 +450,16 @@ class ReceiverGUI:
         ttk.Radiobutton(top, text="USB", variable=self._conn_mode, value="usb", command=self._on_mode_change).pack(side="left", padx=(0, 4))
         self.usb_combo = ttk.Combobox(top, state="readonly", width=22, font=("Segoe UI", 8))
         self.usb_combo.pack(side="left", padx=(0, 4))
-        ttk.Button(top, text="Quét USB", command=self._scan_usb_devices).pack(side="left", padx=(0, 10))
+        self.usb_combo.bind("<<ComboboxSelected>>", lambda _e: self._conn_mode.set("usb"))
+        ttk.Button(top, text="Quét USB", command=self._on_scan_usb_clicked).pack(side="left", padx=(0, 10))
 
         ttk.Radiobutton(top, text="Wi-Fi", variable=self._conn_mode, value="wifi", command=self._on_mode_change).pack(side="left", padx=(0, 4))
         self.wifi_combo = ttk.Combobox(top, textvariable=self._wifi_ip_var, width=20, font=("Segoe UI", 8))
         self.wifi_combo.pack(side="left", padx=(0, 8))
+        self.wifi_combo.bind("<FocusIn>", lambda _e: self._conn_mode.set("wifi"))
+        self.wifi_combo.bind("<KeyRelease>", lambda _e: self._conn_mode.set("wifi"))
+        self.wifi_combo.bind("<<ComboboxSelected>>", lambda _e: self._conn_mode.set("wifi"))
+        self.wifi_combo.bind("<Return>", lambda _e: self._toggle_connect())
 
         self.connect_btn = tk.Button(
             top,
@@ -625,9 +630,10 @@ class ReceiverGUI:
         # Quick utility toggles
         r4 = ttk.Frame(ctrl_card, style="Card.TFrame")
         r4.pack(fill="x", pady=(4, 2))
-        ttk.Button(r4, text="Ép Mic Dưới", command=lambda: self.session.send_control("lock_bottom_mic")).pack(side="left", expand=True, fill="x", padx=1)
-        ttk.Button(r4, text="Lật gương", command=self._toggle_mirror).pack(side="left", expand=True, fill="x", padx=1)
-        ttk.Button(r4, text="Khóa AF/AE", command=self._toggle_af_ae).pack(side="left", expand=True, fill="x", padx=1)
+        ttk.Button(r4, text="Mic Dưới", width=8, command=lambda: self.session.send_control("lock_bottom_mic")).pack(side="left", expand=True, fill="x", padx=1)
+        ttk.Button(r4, text="Mic Sau", width=8, command=lambda: self.session.send_control("lock_back_mic")).pack(side="left", expand=True, fill="x", padx=1)
+        ttk.Button(r4, text="Lật gương", width=9, command=self._toggle_mirror).pack(side="left", expand=True, fill="x", padx=1)
+        ttk.Button(r4, text="Khóa AF/AE", width=9, command=self._toggle_af_ae).pack(side="left", expand=True, fill="x", padx=1)
 
         r5 = ttk.Frame(ctrl_card, style="Card.TFrame")
         r5.pack(fill="x", pady=2)
@@ -645,6 +651,21 @@ class ReceiverGUI:
 
     def _on_mode_change(self) -> None:
         pass
+
+    def _on_scan_usb_clicked(self) -> None:
+        self._conn_mode.set("usb")
+        self._scan_usb_devices(silent=False)
+
+    @staticmethod
+    def _get_pc_lan_ip() -> str:
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.connect(("8.8.8.8", 80))
+            ip = s.getsockname()[0]
+            s.close()
+            return ip
+        except OSError:
+            return "không rõ"
 
     def _scan_usb_devices(self, silent: bool = False) -> None:
         try:
@@ -730,12 +751,20 @@ class ReceiverGUI:
         self.session.send_control("set_blackout", bool_value=self._blackout)
 
     def _toggle_connect(self) -> None:
+        if getattr(self, "_connecting", False):
+            return
         if self.session.is_connected:
             self.session.disconnect()
             return
 
         self._apply_vcam_mode()
         mode = self._conn_mode.get()
+        # Smart fallback: if USB mode is selected with no USB device, but user typed a Wi-Fi IP, use Wi-Fi!
+        typed_wifi = self._wifi_ip_var.get().strip()
+        if mode == "usb" and not self._usb_devices and typed_wifi:
+            mode = "wifi"
+            self._conn_mode.set("wifi")
+
         if mode == "usb":
             if not self._usb_devices:
                 self._scan_usb_devices(silent=False)
@@ -745,27 +774,73 @@ class ReceiverGUI:
             if idx >= len(self._usb_devices):
                 idx = 0
             dev = self._usb_devices[idx]
-            try:
-                self.session.connect_over_usb(dev.device_id)
-            except Exception as exc:
-                messagebox.showerror("Lỗi kết nối USB", str(exc))
+            self._start_async_connect("usb", dev.device_id, f"USB #{dev.device_id}")
         else:
-            raw = self._wifi_ip_var.get().strip()
+            raw = typed_wifi
             if not raw:
-                messagebox.showwarning("Thiếu IP Wi-Fi", "Hãy nhập IP Wi-Fi hiển thị trên màn hình iPhone (hoặc đợi tự động quét).")
+                messagebox.showwarning(
+                    "Thiếu IP Wi-Fi",
+                    "Hãy nhập IP Wi-Fi hiển thị ở góc trên trái màn hình iPhone (ví dụ: 192.168.1.15).",
+                )
                 return
-            # Strip optional display label like "iPhone XS Max — 192.168.1.5"
-            if "—" in raw:
-                raw = raw.split("—")[-1].strip()
-            host = raw
-            port = TCP_PORT
-            if ":" in raw:
-                host, port_str = raw.rsplit(":", 1)
-                port = int(port_str)
             try:
-                self.session.connect_over_wifi(host, port)
+                if "—" in raw:
+                    raw = raw.split("—")[-1].strip()
+                raw = raw.replace("http://", "").replace("https://", "").strip().strip("/")
+                host = raw
+                port = TCP_PORT
+                if ":" in raw:
+                    host_part, port_part = raw.rsplit(":", 1)
+                    host = host_part.strip()
+                    port_part = port_part.strip()
+                    port = int(port_part) if port_part else TCP_PORT
+                if not host:
+                    raise ValueError("Địa chỉ IP trống")
+            except ValueError:
+                messagebox.showerror(
+                    "Sai định dạng IP",
+                    f"Địa chỉ '{typed_wifi}' không hợp lệ.\nChỉ cần nhập IP (ví dụ: 192.168.1.15 hoặc 192.168.1.15:45888).",
+                )
+                return
+
+            self._start_async_connect("wifi", (host, port), f"{host}:{port}")
+
+    def _start_async_connect(self, mode: str, target, target_label: str) -> None:
+        self._connecting = True
+        self.connect_btn.config(text="Đang nối...", bg="#d97706", state="disabled")
+        self.conn_status_lbl.config(text=f"● Đang kết nối {target_label}...", foreground="#fbbf24")
+        self.root.update_idletasks()
+
+        def worker() -> None:
+            err_msg: Optional[str] = None
+            try:
+                if mode == "usb":
+                    self.session.connect_over_usb(int(target))
+                else:
+                    host, port = target
+                    self.session.connect_over_wifi(host, port)
             except Exception as exc:
-                messagebox.showerror("Lỗi kết nối Wi-Fi", str(exc))
+                err_msg = str(exc)
+
+            def finish() -> None:
+                self._connecting = False
+                self.connect_btn.config(state="normal")
+                if err_msg is not None:
+                    self._apply_conn_ui(False, "Kết nối thất bại")
+                    pc_ip = self._get_pc_lan_ip()
+                    hint = ""
+                    if mode == "wifi":
+                        hint = (
+                            f"\n\nKiểm tra nhanh:\n"
+                            f"1. IP máy tính hiện tại: {pc_ip} (iPhone phải cùng dải mạng Wi-Fi, ví dụ cùng 192.168.1.x).\n"
+                            f"2. Trên iPhone: mở Cài đặt → Quyền riêng tư & Bảo mật → Mạng cục bộ → bật ON cho BottomMicCam.\n"
+                            f"3. Đảm bảo app BottomMicCam đang mở sáng màn hình trên iPhone và báo 'TCP OK'."
+                        )
+                    messagebox.showerror("Không kết nối được", err_msg + hint)
+
+            self.root.after(0, finish)
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _on_conn_change_bg(self, connected: bool, label: str) -> None:
         self.root.after(0, lambda: self._apply_conn_ui(connected, label))
@@ -824,13 +899,18 @@ class ReceiverGUI:
                     f"Pin: {st.get('batteryPercent', 0)}% | Nhiệt: {st.get('thermalState', '-')}"
                 )
             )
-            mic_ori = st.get("micActiveOrientation", "-")
+            mic_ori = str(st.get("micActiveOrientation", "-"))
             mic_name = st.get("micActiveName", "-")
             mic_loc = st.get("micActiveLocation", "-")
-            ok_tag = "✓ ĐÚNG MIC DƯỚI" if "Bottom" in str(mic_ori) else "⚠ KIỂM TRA MIC"
+            if "Bottom" in mic_ori:
+                ok_tag, fg_col = "✓ MIC DƯỚI", "#4ade80"
+            elif "Back" in mic_ori:
+                ok_tag, fg_col = "✓ MIC SAU", "#4ade80"
+            else:
+                ok_tag, fg_col = "⚠ KIỂM TRA MIC", "#fbbf24"
             self.iphone_mic_lbl.config(
                 text=f"Mic iPhone: {mic_name} ({mic_ori} / {mic_loc}) — {ok_tag}",
-                foreground="#4ade80" if "Bottom" in str(mic_ori) else "#fbbf24",
+                foreground=fg_col,
             )
         self.vcam_status_lbl.config(text=self.session.vcam_status)
 
