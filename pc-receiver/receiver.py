@@ -38,6 +38,7 @@ from protocol import (
     read_packet,
     read_packet_buffered,
 )
+from settings_store import load_settings, save_settings
 from usbmux import UsbDevice, UsbMuxError, connect_usb, list_usb_devices
 from virtual_cam import OBSVirtualCamWriter, UnityCaptureWriter
 
@@ -415,14 +416,27 @@ class ReceiverGUI:
         self.root = root
         self.root.title("BottomMicCam PC Receiver — Webcam & Mic Chân Sạc (USB + Wi-Fi)")
 
-        # Fit comfortably inside 1360x768 (leaving room for Windows taskbar & title bar)
+        self._settings = load_settings()
+        self._save_after_id: Optional[str] = None
+        self._restoring = True
+
+        # Fit comfortably inside 1360x768 or restore last saved geometry clamped to current screen
         screen_w = self.root.winfo_screenwidth()
         screen_h = self.root.winfo_screenheight()
-        win_w = min(1240, max(900, screen_w - 60))
-        win_h = min(660, max(540, screen_h - 96))
-        pos_x = max(0, (screen_w - win_w) // 2)
-        pos_y = max(0, (screen_h - win_h - 40) // 2)
-        self.root.geometry(f"{win_w}x{win_h}+{pos_x}+{pos_y}")
+        default_w = min(1240, max(900, screen_w - 60))
+        default_h = min(660, max(540, screen_h - 96))
+        default_x = max(0, (screen_w - default_w) // 2)
+        default_y = max(0, (screen_h - default_h - 40) // 2)
+        geom = self._parse_clamped_geometry(
+            str(self._settings.get("window_geometry", "")),
+            screen_w,
+            screen_h,
+            default_w,
+            default_h,
+            default_x,
+            default_y,
+        )
+        self.root.geometry(geom)
         self.root.minsize(880, 520)
         self.root.configure(bg="#111827")
 
@@ -443,25 +457,124 @@ class ReceiverGUI:
         self._audio_devices: List[AudioOutputDevice] = []
         self._photo_image: Optional[ImageTk.PhotoImage] = None
         self._latest_status: dict = {}
-        self._conn_mode = tk.StringVar(value="usb")
-        self._wifi_ip_var = tk.StringVar(value="")
-        self._vcam_mode_var = tk.StringVar(value="unity")
-        self._pc_gain_var = tk.DoubleVar(value=0.0)
-        self._gate_db_var = tk.DoubleVar(value=-60.0)
-        self._iphone_gain_var = tk.DoubleVar(value=6.0)
-        self._bitrate_var = tk.DoubleVar(value=6.0)
-        self._mirrored = False
-        self._af_ae_locked = False
+
+        saved_conn = self._settings["conn_mode"] if self._settings["conn_mode"] in ("usb", "wifi") else "usb"
+        saved_vcam = self._settings["vcam_mode"] if self._settings["vcam_mode"] in ("unity", "obs", "http_only") else "unity"
+        self._conn_mode = tk.StringVar(value=saved_conn)
+        self._wifi_ip_var = tk.StringVar(value=str(self._settings["wifi_ip"]))
+        self._vcam_mode_var = tk.StringVar(value=saved_vcam)
+        self._pc_gain_var = tk.DoubleVar(value=float(self._settings["pc_gain_db"]))
+        self._gate_db_var = tk.DoubleVar(value=float(self._settings["noise_gate_db"]))
+        self._iphone_gain_var = tk.DoubleVar(value=float(self._settings["iphone_gain_db"]))
+        self._bitrate_var = tk.DoubleVar(value=float(self._settings["iphone_bitrate_mbps"]))
+        self._auto_apply_var = tk.BooleanVar(value=bool(self._settings["auto_apply_iphone"]))
+
+        self._iphone_camera = str(self._settings["iphone_camera"])
+        self._iphone_resolution = str(self._settings["iphone_resolution"])
+        self._iphone_fps = int(self._settings["iphone_fps"])
+        self._iphone_orientation = str(self._settings["iphone_orientation"])
+        self._iphone_mic = str(self._settings["iphone_mic"])
+        self._mirrored = bool(self._settings["iphone_mirrored"])
+        self._af_ae_locked = bool(self._settings["iphone_af_ae_locked"])
         self._mic_muted = False
         self._blackout = False
+        self._applying_saved_until: float = 0.0
 
         self._build_styles()
         self._build_ui()
-        self._refresh_audio_devices()
+        self._apply_restored_controls()
+        self._refresh_audio_devices(restore_saved=True)
         self._scan_usb_devices(silent=True)
+        self._restoring = False
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self._ui_tick()
+
+    @staticmethod
+    def _parse_clamped_geometry(
+        saved: str,
+        sw: int,
+        sh: int,
+        dw: int,
+        dh: int,
+        dx: int,
+        dy: int,
+    ) -> str:
+        try:
+            if saved and "x" in saved and "+" in saved:
+                size_part, pos_part = saved.split("+", 1)
+                w_s, h_s = size_part.split("x", 1)
+                x_s, y_s = pos_part.split("+", 1)
+                w = max(880, min(sw - 20, int(w_s)))
+                h = max(520, min(sh - 60, int(h_s)))
+                x = max(0, min(sw - w, int(x_s)))
+                y = max(0, min(sh - h - 40, int(y_s)))
+                return f"{w}x{h}+{x}+{y}"
+        except Exception:
+            pass
+        return f"{dw}x{dh}+{dx}+{dy}"
+
+    def _apply_restored_controls(self) -> None:
+        pc_gain = round(self._pc_gain_var.get())
+        self.pc_gain_lbl.config(text=f"PC Gain: {pc_gain:+d} dB")
+        self.audio_bridge.set_gain_db(pc_gain)
+
+        gate_db = round(self._gate_db_var.get())
+        self.gate_lbl.config(text="Noise Gate: Tắt" if gate_db <= -59 else f"Noise Gate: {gate_db} dB")
+        self.audio_bridge.set_noise_gate_db(gate_db)
+
+        mbps = round(self._bitrate_var.get() * 2) / 2.0
+        self.bitrate_lbl.config(text=f"Bitrate: {mbps:.1f} Mbps")
+
+        igain = round(self._iphone_gain_var.get())
+        self.igain_lbl.config(text=f"Mic iPhone: {igain:+d} dB")
+
+        self.session.set_vcam_mode(self._vcam_mode_var.get())
+
+    def _collect_current_settings(self) -> dict:
+        sel = self.audio_combo.current()
+        if sel <= 0 or sel - 1 >= len(self._audio_devices):
+            audio_key = ""
+        else:
+            dev = self._audio_devices[sel - 1]
+            audio_key = f"{dev.name}|{dev.hostapi_name}"
+
+        return {
+            "conn_mode": self._conn_mode.get(),
+            "wifi_ip": self._wifi_ip_var.get().strip(),
+            "vcam_mode": self._vcam_mode_var.get(),
+            "audio_device_key": audio_key,
+            "pc_gain_db": int(round(self._pc_gain_var.get())),
+            "noise_gate_db": int(round(self._gate_db_var.get())),
+            "auto_apply_iphone": bool(self._auto_apply_var.get()),
+            "iphone_camera": self._iphone_camera,
+            "iphone_resolution": self._iphone_resolution,
+            "iphone_fps": int(self._iphone_fps),
+            "iphone_orientation": self._iphone_orientation,
+            "iphone_bitrate_mbps": round(self._bitrate_var.get() * 2) / 2.0,
+            "iphone_gain_db": int(round(self._iphone_gain_var.get())),
+            "iphone_mic": self._iphone_mic,
+            "iphone_mirrored": bool(self._mirrored),
+            "iphone_af_ae_locked": bool(self._af_ae_locked),
+            "window_geometry": self.root.geometry(),
+        }
+
+    def _schedule_save_settings(self) -> None:
+        if self._restoring:
+            return
+        if self._save_after_id is not None:
+            try:
+                self.root.after_cancel(self._save_after_id)
+            except Exception:
+                pass
+        self._save_after_id = self.root.after(250, self._flush_save_settings)
+
+    def _flush_save_settings(self) -> None:
+        self._save_after_id = None
+        if self._restoring:
+            return
+        self._settings = self._collect_current_settings()
+        save_settings(self._settings)
 
     def _build_styles(self) -> None:
         style = ttk.Style()
@@ -476,6 +589,7 @@ class ReceiverGUI:
         style.configure("Title.TLabel", background="#1f2937", foreground="#38bdf8", font=("Segoe UI", 9, "bold"))
         style.configure("TButton", font=("Segoe UI", 8, "bold"), padding=(5, 2))
         style.configure("TRadiobutton", background="#1f2937", foreground="#f3f4f6", font=("Segoe UI", 8))
+        style.configure("TCheckbutton", background="#1f2937", foreground="#d1d5db", font=("Segoe UI", 8))
 
     def _build_ui(self) -> None:
         # ---- Top Connection Bar (compact for 1360x768) ----
@@ -485,15 +599,15 @@ class ReceiverGUI:
         ttk.Radiobutton(top, text="USB", variable=self._conn_mode, value="usb", command=self._on_mode_change).pack(side="left", padx=(0, 4))
         self.usb_combo = ttk.Combobox(top, state="readonly", width=22, font=("Segoe UI", 8))
         self.usb_combo.pack(side="left", padx=(0, 4))
-        self.usb_combo.bind("<<ComboboxSelected>>", lambda _e: self._conn_mode.set("usb"))
+        self.usb_combo.bind("<<ComboboxSelected>>", lambda _e: self._set_conn_mode("usb"))
         ttk.Button(top, text="Quét USB", command=self._on_scan_usb_clicked).pack(side="left", padx=(0, 10))
 
         ttk.Radiobutton(top, text="Wi-Fi", variable=self._conn_mode, value="wifi", command=self._on_mode_change).pack(side="left", padx=(0, 4))
         self.wifi_combo = ttk.Combobox(top, textvariable=self._wifi_ip_var, width=20, font=("Segoe UI", 8))
         self.wifi_combo.pack(side="left", padx=(0, 8))
-        self.wifi_combo.bind("<FocusIn>", lambda _e: self._conn_mode.set("wifi"))
-        self.wifi_combo.bind("<KeyRelease>", lambda _e: self._conn_mode.set("wifi"))
-        self.wifi_combo.bind("<<ComboboxSelected>>", lambda _e: self._conn_mode.set("wifi"))
+        self.wifi_combo.bind("<FocusIn>", lambda _e: self._set_conn_mode("wifi"))
+        self.wifi_combo.bind("<KeyRelease>", lambda _e: (self._set_conn_mode("wifi"), self._schedule_save_settings()))
+        self.wifi_combo.bind("<<ComboboxSelected>>", lambda _e: (self._set_conn_mode("wifi"), self._schedule_save_settings()))
         self.wifi_combo.bind("<Return>", lambda _e: self._toggle_connect())
 
         self.connect_btn = tk.Button(
@@ -629,24 +743,24 @@ class ReceiverGUI:
         # Camera lens row
         r1 = ttk.Frame(ctrl_card, style="Card.TFrame")
         r1.pack(fill="x", pady=(4, 2))
-        ttk.Button(r1, text="Cam Trước", command=lambda: self.session.send_control("switch_camera", string_value="front")).pack(side="left", expand=True, fill="x", padx=1)
-        ttk.Button(r1, text="Sau 1x", command=lambda: self.session.send_control("switch_camera", string_value="back_wide")).pack(side="left", expand=True, fill="x", padx=1)
-        ttk.Button(r1, text="Sau 2x", command=lambda: self.session.send_control("switch_camera", string_value="back_tele")).pack(side="left", expand=True, fill="x", padx=1)
+        ttk.Button(r1, text="Cam Trước", command=lambda: self._cmd_camera("front")).pack(side="left", expand=True, fill="x", padx=1)
+        ttk.Button(r1, text="Sau 1x", command=lambda: self._cmd_camera("back_wide")).pack(side="left", expand=True, fill="x", padx=1)
+        ttk.Button(r1, text="Sau 2x", command=lambda: self._cmd_camera("back_tele")).pack(side="left", expand=True, fill="x", padx=1)
 
         # Resolution/FPS row
         r2 = ttk.Frame(ctrl_card, style="Card.TFrame")
         r2.pack(fill="x", pady=2)
-        ttk.Button(r2, text="720p 30", width=8, command=lambda: self.session.send_control("set_resolution", string_value="720p", int_value=30)).pack(side="left", expand=True, fill="x", padx=1)
-        ttk.Button(r2, text="720p 60", width=8, command=lambda: self.session.send_control("set_resolution", string_value="720p", int_value=60)).pack(side="left", expand=True, fill="x", padx=1)
-        ttk.Button(r2, text="1080p 30", width=8, command=lambda: self.session.send_control("set_resolution", string_value="1080p", int_value=30)).pack(side="left", expand=True, fill="x", padx=1)
-        ttk.Button(r2, text="1080p 60", width=8, command=lambda: self.session.send_control("set_resolution", string_value="1080p", int_value=60)).pack(side="left", expand=True, fill="x", padx=1)
+        ttk.Button(r2, text="720p 30", width=8, command=lambda: self._cmd_resolution("720p", 30)).pack(side="left", expand=True, fill="x", padx=1)
+        ttk.Button(r2, text="720p 60", width=8, command=lambda: self._cmd_resolution("720p", 60)).pack(side="left", expand=True, fill="x", padx=1)
+        ttk.Button(r2, text="1080p 30", width=8, command=lambda: self._cmd_resolution("1080p", 30)).pack(side="left", expand=True, fill="x", padx=1)
+        ttk.Button(r2, text="1080p 60", width=8, command=lambda: self._cmd_resolution("1080p", 60)).pack(side="left", expand=True, fill="x", padx=1)
 
         # Orientation row
         r3 = ttk.Frame(ctrl_card, style="Card.TFrame")
         r3.pack(fill="x", pady=2)
-        ttk.Button(r3, text="Sạc Phải", command=lambda: self.session.send_control("set_orientation", string_value="landscape_right_port")).pack(side="left", expand=True, fill="x", padx=1)
-        ttk.Button(r3, text="Sạc Trái", command=lambda: self.session.send_control("set_orientation", string_value="landscape_left_port")).pack(side="left", expand=True, fill="x", padx=1)
-        ttk.Button(r3, text="Quay Dọc", command=lambda: self.session.send_control("set_orientation", string_value="portrait")).pack(side="left", expand=True, fill="x", padx=1)
+        ttk.Button(r3, text="Sạc Phải", command=lambda: self._cmd_orientation("landscape_right_port")).pack(side="left", expand=True, fill="x", padx=1)
+        ttk.Button(r3, text="Sạc Trái", command=lambda: self._cmd_orientation("landscape_left_port")).pack(side="left", expand=True, fill="x", padx=1)
+        ttk.Button(r3, text="Quay Dọc", command=lambda: self._cmd_orientation("portrait")).pack(side="left", expand=True, fill="x", padx=1)
 
         # Bitrate slider
         br_row = ttk.Frame(ctrl_card, style="Card.TFrame")
@@ -665,8 +779,8 @@ class ReceiverGUI:
         # Quick utility toggles
         r4 = ttk.Frame(ctrl_card, style="Card.TFrame")
         r4.pack(fill="x", pady=(4, 2))
-        ttk.Button(r4, text="Mic Dưới", width=8, command=lambda: self.session.send_control("lock_bottom_mic")).pack(side="left", expand=True, fill="x", padx=1)
-        ttk.Button(r4, text="Mic Sau", width=8, command=lambda: self.session.send_control("lock_back_mic")).pack(side="left", expand=True, fill="x", padx=1)
+        ttk.Button(r4, text="Mic Dưới", width=8, command=lambda: self._cmd_mic("bottom")).pack(side="left", expand=True, fill="x", padx=1)
+        ttk.Button(r4, text="Mic Sau", width=8, command=lambda: self._cmd_mic("back")).pack(side="left", expand=True, fill="x", padx=1)
         ttk.Button(r4, text="Lật gương", width=9, command=self._toggle_mirror).pack(side="left", expand=True, fill="x", padx=1)
         ttk.Button(r4, text="Khóa AF/AE", width=9, command=self._toggle_af_ae).pack(side="left", expand=True, fill="x", padx=1)
 
@@ -675,8 +789,15 @@ class ReceiverGUI:
         ttk.Button(r5, text="Tắt/Bật Mic", command=self._toggle_mute).pack(side="left", expand=True, fill="x", padx=1)
         ttk.Button(r5, text="Tắt màn OLED", command=self._toggle_blackout).pack(side="left", expand=True, fill="x", padx=1)
 
+        ttk.Checkbutton(
+            ctrl_card,
+            text="Tự áp dụng cài đặt đã lưu lên iPhone khi kết nối",
+            variable=self._auto_apply_var,
+            command=self._schedule_save_settings,
+        ).pack(anchor="w", pady=(3, 0))
+
         self.iphone_mic_lbl = ttk.Label(ctrl_card, text="Mic iPhone: (chờ kết nối)", style="Card.TLabel", wraplength=316)
-        self.iphone_mic_lbl.pack(anchor="w", pady=(5, 0))
+        self.iphone_mic_lbl.pack(anchor="w", pady=(3, 0))
 
     def _center_preview_placeholder(self, event) -> None:
         if self._photo_image is None and self.preview_canvas.find_withtag(self.preview_text_id):
@@ -684,12 +805,53 @@ class ReceiverGUI:
 
     # ---- Handlers ----
 
+    def _set_conn_mode(self, mode: str) -> None:
+        self._conn_mode.set(mode)
+        self._schedule_save_settings()
+
     def _on_mode_change(self) -> None:
-        pass
+        self._schedule_save_settings()
 
     def _on_scan_usb_clicked(self) -> None:
-        self._conn_mode.set("usb")
+        self._set_conn_mode("usb")
         self._scan_usb_devices(silent=False)
+
+    def _cmd_camera(self, lens: str) -> None:
+        self._iphone_camera = lens
+        self._mirrored = (lens == "front")
+        self.session.send_control("switch_camera", string_value=lens)
+        self._schedule_save_settings()
+
+    def _cmd_resolution(self, res: str, fps: int) -> None:
+        self._iphone_resolution = res
+        self._iphone_fps = fps
+        self.session.send_control("set_resolution", string_value=res, int_value=fps)
+        self._schedule_save_settings()
+
+    def _cmd_orientation(self, ori: str) -> None:
+        self._iphone_orientation = ori
+        self.session.send_control("set_orientation", string_value=ori)
+        self._schedule_save_settings()
+
+    def _cmd_mic(self, which: str) -> None:
+        self._iphone_mic = which
+        action = "lock_back_mic" if which == "back" else "lock_bottom_mic"
+        self.session.send_control(action)
+        self._schedule_save_settings()
+
+    def _apply_saved_iphone_settings(self) -> None:
+        if not self.session.is_connected or not self._auto_apply_var.get():
+            return
+        self.session.send_control("switch_camera", string_value=self._iphone_camera)
+        self.session.send_control("set_resolution", string_value=self._iphone_resolution, int_value=self._iphone_fps)
+        self.session.send_control("set_orientation", string_value=self._iphone_orientation)
+        mbps = round(self._bitrate_var.get() * 2) / 2.0
+        self.session.send_control("set_bitrate", float_value=mbps)
+        self.session.send_control("set_gain", float_value=float(round(self._iphone_gain_var.get())))
+        self.session.send_control("lock_back_mic" if self._iphone_mic == "back" else "lock_bottom_mic")
+        self.session.send_control("set_mirror", bool_value=self._mirrored)
+        self.session.send_control("set_af_ae_lock", bool_value=self._af_ae_locked)
+        self.session.send_control("request_keyframe")
 
     @staticmethod
     def _get_pc_lan_ip() -> str:
@@ -718,30 +880,61 @@ class ReceiverGUI:
             if not silent:
                 messagebox.showwarning("Kết nối USB", str(exc))
 
-    def _refresh_audio_devices(self) -> None:
+    def _refresh_audio_devices(self, restore_saved: bool = False) -> None:
+        prev_key = None
+        if restore_saved:
+            prev_key = self._settings.get("audio_device_key")
+        else:
+            sel = self.audio_combo.current()
+            if sel > 0 and sel - 1 < len(self._audio_devices):
+                d = self._audio_devices[sel - 1]
+                prev_key = f"{d.name}|{d.hostapi_name}"
+
         self._audio_devices = list_output_devices()
         labels = ["(Tắt xuất âm thanh PC)"] + [d.display_label for d in self._audio_devices]
         self.audio_combo["values"] = labels
-        # Auto-select VB-Cable Input if installed
-        vb_idx = next((i + 1 for i, d in enumerate(self._audio_devices) if d.is_vbcable), None)
-        if vb_idx is not None:
-            self.audio_combo.current(vb_idx)
-            self._on_audio_device_selected()
-        else:
-            self.audio_combo.current(0)
 
-    def _on_audio_device_selected(self) -> None:
+        target_idx: Optional[int] = None
+        if prev_key == "":
+            target_idx = 0
+        elif isinstance(prev_key, str) and prev_key:
+            for i, d in enumerate(self._audio_devices):
+                if f"{d.name}|{d.hostapi_name}" == prev_key:
+                    target_idx = i + 1
+                    break
+            if target_idx is None:
+                # Fallback match by device name ignoring hostapi suffix
+                want_name = prev_key.split("|", 1)[0]
+                for i, d in enumerate(self._audio_devices):
+                    if d.name == want_name:
+                        target_idx = i + 1
+                        break
+
+        if target_idx is None:
+            # First run or saved device disconnected -> auto-select VB-Cable Input if installed
+            vb_idx = next((i + 1 for i, d in enumerate(self._audio_devices) if d.is_vbcable), None)
+            target_idx = vb_idx if vb_idx is not None else 0
+
+        self.audio_combo.current(target_idx)
+        self._on_audio_device_selected(save=not restore_saved)
+
+    def _on_audio_device_selected(self, save: bool = True) -> None:
         sel = self.audio_combo.current()
         if sel <= 0 or sel - 1 >= len(self._audio_devices):
             self.audio_bridge.stop()
+            if save:
+                self._schedule_save_settings()
             return
         dev = self._audio_devices[sel - 1]
         ok = self.audio_bridge.start(dev.index)
         if not ok and self.audio_bridge.last_error:
             messagebox.showerror("Lỗi thiết bị âm thanh", self.audio_bridge.last_error)
+        if save:
+            self._schedule_save_settings()
 
     def _apply_vcam_mode(self) -> None:
         self.session.set_vcam_mode(self._vcam_mode_var.get())
+        self._schedule_save_settings()
 
     def _copy_obs_url(self) -> None:
         url = f"http://127.0.0.1:{MJPEG_PORT}/"
@@ -753,29 +946,35 @@ class ReceiverGUI:
         db = round(self._pc_gain_var.get())
         self.pc_gain_lbl.config(text=f"PC Gain: {db:+d} dB")
         self.audio_bridge.set_gain_db(db)
+        self._schedule_save_settings()
 
     def _on_gate_change(self, _val) -> None:
         db = round(self._gate_db_var.get())
         self.gate_lbl.config(text="Noise Gate: Tắt" if db <= -59 else f"Noise Gate: {db} dB")
         self.audio_bridge.set_noise_gate_db(db)
+        self._schedule_save_settings()
 
     def _on_bitrate_change(self, _val) -> None:
         mbps = round(self._bitrate_var.get() * 2) / 2.0
         self.bitrate_lbl.config(text=f"Bitrate: {mbps:.1f} Mbps")
         self.session.send_control("set_bitrate", float_value=mbps)
+        self._schedule_save_settings()
 
     def _on_iphone_gain_change(self, _val) -> None:
         db = round(self._iphone_gain_var.get())
         self.igain_lbl.config(text=f"Mic iPhone: {db:+d} dB")
         self.session.send_control("set_gain", float_value=float(db))
+        self._schedule_save_settings()
 
     def _toggle_mirror(self) -> None:
         self._mirrored = not self._mirrored
         self.session.send_control("set_mirror", bool_value=self._mirrored)
+        self._schedule_save_settings()
 
     def _toggle_af_ae(self) -> None:
         self._af_ae_locked = not self._af_ae_locked
         self.session.send_control("set_af_ae_lock", bool_value=self._af_ae_locked)
+        self._schedule_save_settings()
 
     def _toggle_mute(self) -> None:
         self._mic_muted = not self._mic_muted
@@ -884,6 +1083,11 @@ class ReceiverGUI:
         if connected:
             self.connect_btn.config(text="Ngắt kết nối", bg="#dc2626", activebackground="#b91c1c")
             self.conn_status_lbl.config(text=f"● Đã kết nối: {label}", foreground="#4ade80")
+            self._schedule_save_settings()
+            # Push saved iPhone presets shortly after connection stabilizes
+            if self._auto_apply_var.get():
+                self._applying_saved_until = time.monotonic() + 1.5
+                self.root.after(250, self._apply_saved_iphone_settings)
         else:
             self.connect_btn.config(text="Kết nối", bg="#16a34a", activebackground="#15803d")
             self.conn_status_lbl.config(text=f"● {label}", foreground="#fbbf24")
@@ -923,8 +1127,9 @@ class ReceiverGUI:
         # 4. Update telemetry text
         st = self._latest_status
         if self.session.is_connected and st:
-            self._mirrored = bool(st.get("mirrored", self._mirrored))
-            self._af_ae_locked = bool(st.get("afAeLocked", self._af_ae_locked))
+            if time.monotonic() >= self._applying_saved_until:
+                self._mirrored = bool(st.get("mirrored", self._mirrored))
+                self._af_ae_locked = bool(st.get("afAeLocked", self._af_ae_locked))
             self._mic_muted = bool(st.get("micMuted", self._mic_muted))
             self._blackout = bool(st.get("blackout", self._blackout))
             self.tele_lbl.config(
@@ -952,6 +1157,7 @@ class ReceiverGUI:
         self.root.after(33, self._ui_tick)
 
     def _on_close(self) -> None:
+        self._flush_save_settings()
         self.session.disconnect()
         self.audio_bridge.stop()
         self.mjpeg_server.stop()

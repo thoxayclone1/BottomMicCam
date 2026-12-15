@@ -11,4 +11,6 @@ __pycache__/
 *.py[cod]
 pc-receiver/.venv/
 pc-receiver/venv/
+pc-receiver/settings.json
+pc-receiver/settings.json.tmp
 *.log
