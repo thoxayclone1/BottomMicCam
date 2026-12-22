@@ -7,18 +7,26 @@ private final class StreamMetricsCounter {
     private let lock = NSLock()
     private var frameCount: Int = 0
     private var byteCount: Int = 0
-    private var streamingEnabled: Bool = true
+    private var videoStreamingEnabled: Bool = true
+    private var audioStreamingEnabled: Bool = true
 
-    func setStreamingEnabled(_ enabled: Bool) {
+    func setStreaming(video: Bool, audio: Bool) {
         lock.lock()
-        streamingEnabled = enabled
+        videoStreamingEnabled = video
+        audioStreamingEnabled = audio
         lock.unlock()
     }
 
-    func isStreamingEnabled() -> Bool {
+    func isVideoStreamingEnabled() -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        return streamingEnabled
+        return videoStreamingEnabled
+    }
+
+    func isAudioStreamingEnabled() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return audioStreamingEnabled
     }
 
     func addFrame() {
@@ -128,6 +136,8 @@ final class AppController: ObservableObject {
     private var statsTimer: Timer?
     private var countdownTimer: Timer?
     private var toastHideTask: Task<Void, Never>?
+    private var bgObserver: NSObjectProtocol?
+    private var fgObserver: NSObjectProtocol?
     private let metrics = StreamMetricsCounter()
     private var isStarted = false
 
@@ -140,6 +150,52 @@ final class AppController: ObservableObject {
         freeStorageGB = VlogRecorder.freeStorageGB()
         updateSystemMetrics()
         wireEngines()
+        registerLifecycleObservers()
+    }
+
+    deinit {
+        if let bgObserver { NotificationCenter.default.removeObserver(bgObserver) }
+        if let fgObserver { NotificationCenter.default.removeObserver(fgObserver) }
+    }
+
+    private func registerLifecycleObservers() {
+        bgObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                // In Mic-Only mode, keep audio streaming alive cleanly in background/lock-screen
+                if self.appMode == .micOnly {
+                    self.cameraEngine.stop()
+                    self.audioEngine.reassertPreferredMic()
+                }
+            }
+        }
+
+        fgObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.audioEngine.reassertPreferredMic()
+                if self.appMode == .webcam && self.permissionsGranted {
+                    self.cameraEngine.start(
+                        lens: self.selectedLens,
+                        resolution: self.resolution,
+                        fps: self.targetFPS,
+                        orientation: self.orientation,
+                        mirrored: self.mirrored,
+                        stabilization: .off,
+                        videoHDR: false
+                    )
+                    self.encoder.requestKeyFrame()
+                }
+            }
+        }
     }
 
     func startIfNeeded() {
@@ -226,7 +282,7 @@ final class AppController: ObservableObject {
         }
 
         cameraEngine.onVideoFrame = { pixelBuffer, pts in
-            if metricsRef.isStreamingEnabled() {
+            if metricsRef.isVideoStreamingEnabled() {
                 encoderRef.encode(pixelBuffer: pixelBuffer, presentationTimeStamp: pts)
             }
         }
@@ -237,7 +293,7 @@ final class AppController: ObservableObject {
         }
 
         audioEngine.onAudioPCM = { pcm, tsMs in
-            if metricsRef.isStreamingEnabled() {
+            if metricsRef.isAudioStreamingEnabled() {
                 serverRef.sendAudio(pcmData: pcm, timestampMs: tsMs)
             }
         }
@@ -332,24 +388,41 @@ final class AppController: ObservableObject {
         }
     }
 
-    // MARK: - Mode Switching (Webcam PC <-> Quay Vlog)
+    // MARK: - Mode Switching (Webcam PC <-> Chỉ Mic <-> Quay Vlog)
 
     func switchAppMode(_ newMode: AppMode) {
         guard newMode != appMode else { return }
+        let previousMode = appMode
         if isRecordingVlog {
             stopVlogRecording()
         }
         cancelCountdown()
 
-        if newMode == .vlog {
+        if previousMode == .webcam {
             savedWebcamResolution = resolution
             savedWebcamFPS = targetFPS
+        }
+
+        switch newMode {
+        case .micOnly:
+            appMode = .micOnly
+            blackoutMode = false
+            horizonMonitor.stop()
+            metrics.setStreaming(video: false, audio: true)
+            // Completely stop camera sensor & H.264 encoder to save heat/battery & allow screen lock!
+            cameraEngine.stop()
+            encoder.invalidateSession()
+            UIApplication.shared.isIdleTimerDisabled = false
+            audioEngine.reassertPreferredMic()
+            pushStatusToPC()
+
+        case .vlog:
             appMode = .vlog
             blackoutMode = false
-            metrics.setStreamingEnabled(false)
+            UIApplication.shared.isIdleTimerDisabled = true
+            metrics.setStreaming(video: false, audio: false)
             if showHorizonLevel { horizonMonitor.start() }
 
-            // Auto-configure rear camera max quality when entering Vlog mode
             if selectedLens == .front {
                 selectedLens = .backWide
                 mirrored = false
@@ -360,7 +433,7 @@ final class AppController: ObservableObject {
             resolution = vlogResolution
             targetFPS = vlogFPS
             freeStorageGB = VlogRecorder.freeStorageGB()
-            cameraEngine.reconfigurePipeline(
+            cameraEngine.start(
                 lens: selectedLens,
                 resolution: vlogResolution,
                 fps: vlogFPS,
@@ -372,13 +445,15 @@ final class AppController: ObservableObject {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
                 self?.audioEngine.reassertPreferredMic()
             }
-        } else {
+
+        case .webcam:
             appMode = .webcam
             horizonMonitor.stop()
-            metrics.setStreamingEnabled(true)
+            UIApplication.shared.isIdleTimerDisabled = true
+            metrics.setStreaming(video: true, audio: true)
             resolution = savedWebcamResolution
             targetFPS = savedWebcamFPS
-            cameraEngine.reconfigurePipeline(
+            cameraEngine.start(
                 lens: selectedLens,
                 resolution: resolution,
                 fps: targetFPS,
@@ -388,6 +463,7 @@ final class AppController: ObservableObject {
                 videoHDR: false
             )
             encoder.updateParameters(fps: targetFPS, bitrateMbps: bitrateMbps)
+            encoder.requestKeyFrame()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
                 self?.audioEngine.reassertPreferredMic()
             }
@@ -647,46 +723,50 @@ final class AppController: ObservableObject {
     }
 
     private func handleRemoteCommand(_ cmd: ControlCommand) {
-        guard appMode == .webcam else { return }
+        guard appMode == .webcam || appMode == .micOnly else { return }
         switch cmd.action {
+        case "set_mic_only":
+            if let enable = cmd.boolValue {
+                switchAppMode(enable ? .micOnly : .webcam)
+            }
         case "switch_camera":
-            if let raw = cmd.stringValue, let lens = CameraLens(rawValue: raw) {
+            if appMode == .webcam, let raw = cmd.stringValue, let lens = CameraLens(rawValue: raw) {
                 selectLens(lens)
             }
         case "set_resolution":
-            if let raw = cmd.stringValue, let res = VideoResolution(rawValue: raw) {
+            if appMode == .webcam, let raw = cmd.stringValue, let res = VideoResolution(rawValue: raw) {
                 setResolutionAndFPS(resolution: res, fps: cmd.intValue ?? targetFPS)
             }
         case "set_fps":
-            if let f = cmd.intValue {
+            if appMode == .webcam, let f = cmd.intValue {
                 setResolutionAndFPS(resolution: resolution, fps: f == 60 ? 60 : 30)
             }
         case "set_bitrate":
-            if let b = cmd.floatValue {
+            if appMode == .webcam, let b = cmd.floatValue {
                 setBitrate(Double(b))
             }
         case "set_orientation":
-            if let raw = cmd.stringValue, let ori = StreamOrientation(rawValue: raw) {
+            if appMode == .webcam, let raw = cmd.stringValue, let ori = StreamOrientation(rawValue: raw) {
                 setOrientation(ori)
             }
         case "set_mirror":
-            if let m = cmd.boolValue {
+            if appMode == .webcam, let m = cmd.boolValue {
                 mirrored = m
                 cameraEngine.setMirrored(m)
                 pushStatusToPC()
             }
         case "set_af_ae_lock":
-            if let l = cmd.boolValue {
+            if appMode == .webcam, let l = cmd.boolValue {
                 afAeLocked = l
                 cameraEngine.setAFAELock(l)
                 pushStatusToPC()
             }
         case "set_exposure":
-            if let e = cmd.floatValue { setExposureBias(e) }
+            if appMode == .webcam, let e = cmd.floatValue { setExposureBias(e) }
         case "set_zoom":
-            if let z = cmd.floatValue { setZoom(z) }
+            if appMode == .webcam, let z = cmd.floatValue { setZoom(z) }
         case "set_torch":
-            if let t = cmd.floatValue { setTorch(t) }
+            if appMode == .webcam, let t = cmd.floatValue { setTorch(t) }
         case "set_gain":
             if let g = cmd.floatValue { setMicGain(g) }
         case "set_mute":
@@ -706,12 +786,14 @@ final class AppController: ObservableObject {
         case "lock_back_mic":
             selectBackMic()
         case "set_blackout":
-            if let b = cmd.boolValue {
+            if appMode == .webcam, let b = cmd.boolValue {
                 blackoutMode = b
                 pushStatusToPC()
             }
         case "request_keyframe":
-            encoder.requestKeyFrame()
+            if appMode == .webcam {
+                encoder.requestKeyFrame()
+            }
         default:
             break
         }
@@ -751,7 +833,7 @@ final class AppController: ObservableObject {
     }
 
     private func pushStatusToPC() {
-        guard isConnected, appMode == .webcam else { return }
+        guard isConnected, (appMode == .webcam || appMode == .micOnly) else { return }
         let payload = StatusPayload(
             deviceName: UIDevice.current.name,
             camera: selectedLens.rawValue,
@@ -779,6 +861,7 @@ final class AppController: ObservableObject {
             batteryPercent: batteryPercent,
             batteryCharging: batteryCharging,
             blackout: blackoutMode,
+            micOnly: appMode == .micOnly,
             connectionKind: connectionKind
         )
         server.sendStatus(payload)

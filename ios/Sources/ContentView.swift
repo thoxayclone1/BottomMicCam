@@ -43,33 +43,37 @@ struct ContentView: View {
     private var mainInterface: some View {
         ZStack {
             if controller.permissionsGranted {
-                CameraPreviewView(session: controller.cameraEngine.session) { devicePt, viewPt in
-                    controller.tapToFocus(normalizedPoint: devicePt)
-                    showFocusReticle(at: viewPt)
-                }
-                .ignoresSafeArea()
-
-                // Pro Vlog overlays: Rule-of-Thirds 3x3 Grid & Live Gyro Horizon Level
-                if controller.appMode == .vlog {
-                    if controller.showGrid {
-                        ruleOfThirdsOverlay
-                            .ignoresSafeArea()
-                            .allowsHitTesting(false)
+                if controller.appMode == .micOnly {
+                    micOnlyDashboard
+                } else {
+                    CameraPreviewView(session: controller.cameraEngine.session) { devicePt, viewPt in
+                        controller.tapToFocus(normalizedPoint: devicePt)
+                        showFocusReticle(at: viewPt)
                     }
-                    if controller.showHorizonLevel {
-                        HorizonLevelOverlayView(monitor: controller.horizonMonitor)
-                            .allowsHitTesting(false)
-                    }
-                }
+                    .ignoresSafeArea()
 
-                // Animated Yellow Tap-to-Focus Reticle
-                if let pt = focusReticlePoint {
-                    RoundedRectangle(cornerRadius: 4)
-                        .stroke(Color.yellow, lineWidth: 2)
-                        .frame(width: 68, height: 68)
-                        .position(pt)
-                        .allowsHitTesting(false)
-                        .transition(.scale.combined(with: .opacity))
+                    // Pro Vlog overlays: Rule-of-Thirds 3x3 Grid & Live Gyro Horizon Level
+                    if controller.appMode == .vlog {
+                        if controller.showGrid {
+                            ruleOfThirdsOverlay
+                                .ignoresSafeArea()
+                                .allowsHitTesting(false)
+                        }
+                        if controller.showHorizonLevel {
+                            HorizonLevelOverlayView(monitor: controller.horizonMonitor)
+                                .allowsHitTesting(false)
+                        }
+                    }
+
+                    // Animated Yellow Tap-to-Focus Reticle
+                    if let pt = focusReticlePoint {
+                        RoundedRectangle(cornerRadius: 4)
+                            .stroke(Color.yellow, lineWidth: 2)
+                            .frame(width: 68, height: 68)
+                            .position(pt)
+                            .allowsHitTesting(false)
+                            .transition(.scale.combined(with: .opacity))
+                    }
                 }
             } else if let err = controller.permissionError {
                 VStack(spacing: 12) {
@@ -165,7 +169,7 @@ struct ContentView: View {
                                 .padding(.vertical, 5)
                                 .background(
                                     controller.appMode == mode
-                                        ? (mode == .vlog ? Color.red : Color.accentColor)
+                                        ? (mode == .vlog ? Color.red : (mode == .micOnly ? Color.green : Color.accentColor))
                                         : Color.clear
                                 )
                                 .foregroundColor(.white)
@@ -203,6 +207,17 @@ struct ContentView: View {
                             .padding(.vertical, 5)
                             .background(.ultraThinMaterial, in: Capsule())
                     }
+                } else if controller.appMode == .micOnly {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(controller.isConnected ? Color.green : Color.orange)
+                            .frame(width: 8, height: 8)
+                        Text(controller.isConnected ? "\(controller.connectionKind) • Chỉ Mic" : "Chờ PC (Chỉ Mic)")
+                            .font(.caption2.bold())
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(.ultraThinMaterial, in: Capsule())
                 } else {
                     HStack(spacing: 5) {
                         Circle()
@@ -236,7 +251,7 @@ struct ContentView: View {
 
             // Second row: Mode Info (Wi-Fi TCP OR Vlog Stabilization/Storage) + Live Mic + VU + Clip
             HStack(spacing: 8) {
-                if controller.appMode == .webcam {
+                if controller.appMode == .webcam || controller.appMode == .micOnly {
                     HStack(spacing: 4) {
                         Image(systemName: "wifi")
                             .font(.caption2)
@@ -305,23 +320,25 @@ struct ContentView: View {
 
     private var bottomActionBar: some View {
         HStack(spacing: 8) {
-            // Quick lens buttons
-            HStack(spacing: 5) {
-                ForEach(CameraLens.allCases) { lens in
-                    if lens != .backTele || controller.hasTelephoto {
-                        Button {
-                            controller.selectLens(lens)
-                        } label: {
-                            Text(lensShortTitle(lens))
-                                .font(.caption2.bold())
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 8)
-                                .background(controller.selectedLens == lens ? Color.accentColor : Color.black.opacity(0.65))
-                                .foregroundColor(.white)
-                                .clipShape(Capsule())
+            if controller.appMode != .micOnly {
+                // Quick lens buttons
+                HStack(spacing: 5) {
+                    ForEach(CameraLens.allCases) { lens in
+                        if lens != .backTele || controller.hasTelephoto {
+                            Button {
+                                controller.selectLens(lens)
+                            } label: {
+                                Text(lensShortTitle(lens))
+                                    .font(.caption2.bold())
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 8)
+                                    .background(controller.selectedLens == lens ? Color.accentColor : Color.black.opacity(0.65))
+                                    .foregroundColor(.white)
+                                    .clipShape(Capsule())
+                            }
+                            .disabled(controller.isRecordingVlog)
+                            .opacity(controller.isRecordingVlog ? 0.45 : 1.0)
                         }
-                        .disabled(controller.isRecordingVlog)
-                        .opacity(controller.isRecordingVlog ? 0.45 : 1.0)
                     }
                 }
             }
@@ -376,13 +393,15 @@ struct ContentView: View {
 
             // Drawer toggles
             drawerButton(icon: "mic.fill", label: "Mic", drawer: .mic, badgeColor: controller.micMuted ? .red : .green)
-            drawerButton(icon: "camera.aperture", label: "Cam", drawer: .camera, badgeColor: nil)
-            drawerButton(
-                icon: controller.appMode == .vlog ? "film.fill" : "dot.radiowaves.left.and.right",
-                label: controller.appMode == .vlog ? "4K Vlog" : "Luồng",
-                drawer: .streamOrVlog,
-                badgeColor: controller.appMode == .vlog ? .red : nil
-            )
+            if controller.appMode != .micOnly {
+                drawerButton(icon: "camera.aperture", label: "Cam", drawer: .camera, badgeColor: nil)
+                drawerButton(
+                    icon: controller.appMode == .vlog ? "film.fill" : "dot.radiowaves.left.and.right",
+                    label: controller.appMode == .vlog ? "4K Vlog" : "Luồng",
+                    drawer: .streamOrVlog,
+                    badgeColor: controller.appMode == .vlog ? .red : nil
+                )
+            }
 
             // OLED Blackout button (Webcam mode only)
             if controller.appMode == .webcam {
@@ -928,6 +947,103 @@ struct ContentView: View {
             }
             .stroke(Color.white.opacity(0.28), lineWidth: 0.8)
         }
+    }
+
+    // MARK: - Gaming Audio-Only Dashboard (Camera OFF, Lock-Screen Ready!)
+
+    private var micOnlyDashboard: some View {
+        VStack(spacing: 16) {
+            Spacer()
+
+            ZStack {
+                Circle()
+                    .fill((controller.micMuted ? Color.red : Color.green).opacity(0.14))
+                    .frame(width: 112, height: 112)
+                Circle()
+                    .stroke((controller.micMuted ? Color.red : Color.green).opacity(0.55), lineWidth: 2)
+                    .frame(width: 112, height: 112)
+                Image(systemName: controller.micMuted ? "mic.slash.fill" : "mic.fill")
+                    .font(.system(size: 46))
+                    .foregroundColor(controller.micMuted ? .red : .green)
+            }
+
+            VStack(spacing: 4) {
+                Text("CHẾ ĐỘ CHỈ MICRO CHƠI GAME")
+                    .font(.headline.bold())
+                    .foregroundColor(.white)
+                Text("Camera đã tắt hoàn toàn • \(controller.activeMicName) (\(controller.activeMicOrientation))")
+                    .font(.caption)
+                    .foregroundColor(.green)
+            }
+
+            // Large live VU Meter
+            VStack(spacing: 6) {
+                vuMeterBar(levelDB: controller.micLevelDB, peakDB: controller.micPeakDB)
+                    .frame(height: 16)
+                HStack {
+                    Text(String(format: "Âm lượng: %.0f dB", controller.micLevelDB))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundColor(.secondary)
+                    Spacer()
+                    Text(String(format: "Gain: %+.0f dB", controller.micGainDB))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundColor(.cyan)
+                }
+            }
+            .frame(maxWidth: 300)
+
+            // Quick 1-tap Mic Dưới / Mic Sau / Mute controls
+            HStack(spacing: 10) {
+                Button("Mic Dưới") {
+                    controller.selectMicSource(id: nil)
+                }
+                .font(.caption.bold())
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(controller.activeMicOrientation.contains("Bottom") ? Color.green : Color.white.opacity(0.12))
+                .foregroundColor(.white)
+                .clipShape(Capsule())
+
+                Button("Mic Sau") {
+                    controller.selectBackMic()
+                }
+                .font(.caption.bold())
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(controller.activeMicOrientation.contains("Back") ? Color.green : Color.white.opacity(0.12))
+                .foregroundColor(.white)
+                .clipShape(Capsule())
+
+                Button(controller.micMuted ? "Bật tiếng" : "Tắt tiếng") {
+                    controller.toggleMicMute()
+                }
+                .font(.caption.bold())
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(controller.micMuted ? Color.red : Color.white.opacity(0.16))
+                .foregroundColor(.white)
+                .clipShape(Capsule())
+            }
+
+            // Lock-screen reassurance banner
+            HStack(spacing: 8) {
+                Image(systemName: "lock.fill")
+                    .foregroundColor(.cyan)
+                Text("Bạn có thể bấm nút nguồn KHÓA TẮT MÀN HÌNH ngay bây giờ — micro vẫn chạy ngầm liên tục qua USB & Wi-Fi!")
+                    .font(.caption2)
+                    .foregroundColor(.white.opacity(0.85))
+                    .multilineTextAlignment(.leading)
+            }
+            .padding(12)
+            .frame(maxWidth: 330)
+            .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.cyan.opacity(0.35), lineWidth: 1))
+
+            Spacer()
+        }
+        .padding(.horizontal, 20)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color.black.ignoresSafeArea())
     }
 
     // MARK: - OLED Blackout Overlay

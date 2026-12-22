@@ -37,14 +37,16 @@ enum PacketBuilder {
 
 enum AppMode: String, CaseIterable, Identifiable {
     case webcam = "webcam"
+    case micOnly = "mic_only"
     case vlog = "vlog"
 
     var id: String { rawValue }
 
     var displayName: String {
         switch self {
-        case .webcam: return "Webcam PC"
-        case .vlog: return "Quay Vlog"
+        case .webcam: return "Webcam"
+        case .micOnly: return "Chỉ Mic"
+        case .vlog: return "Vlog 4K"
         }
     }
 }
@@ -288,6 +290,7 @@ struct StatusPayload: Codable {
     let batteryPercent: Int
     let batteryCharging: Bool
     let blackout: Bool
+    let micOnly: Bool
     let connectionKind: String
 }
 

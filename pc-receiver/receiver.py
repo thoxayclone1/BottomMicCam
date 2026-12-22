@@ -474,11 +474,13 @@ class ReceiverGUI:
         self._iphone_fps = int(self._settings["iphone_fps"])
         self._iphone_orientation = str(self._settings["iphone_orientation"])
         self._iphone_mic = str(self._settings["iphone_mic"])
+        self._mic_only = bool(self._settings["iphone_mic_only"])
         self._mirrored = bool(self._settings["iphone_mirrored"])
         self._af_ae_locked = bool(self._settings["iphone_af_ae_locked"])
         self._mic_muted = False
         self._blackout = False
         self._applying_saved_until: float = 0.0
+        self._showing_mic_only_canvas: bool = False
 
         self._build_styles()
         self._build_ui()
@@ -554,6 +556,7 @@ class ReceiverGUI:
             "iphone_bitrate_mbps": round(self._bitrate_var.get() * 2) / 2.0,
             "iphone_gain_db": int(round(self._iphone_gain_var.get())),
             "iphone_mic": self._iphone_mic,
+            "iphone_mic_only": bool(self._mic_only),
             "iphone_mirrored": bool(self._mirrored),
             "iphone_af_ae_locked": bool(self._af_ae_locked),
             "window_geometry": self.root.geometry(),
@@ -787,7 +790,13 @@ class ReceiverGUI:
         r5 = ttk.Frame(ctrl_card, style="Card.TFrame")
         r5.pack(fill="x", pady=2)
         ttk.Button(r5, text="Tắt/Bật Mic", command=self._toggle_mute).pack(side="left", expand=True, fill="x", padx=1)
-        ttk.Button(r5, text="Tắt màn OLED", command=self._toggle_blackout).pack(side="left", expand=True, fill="x", padx=1)
+        self.mic_only_btn = ttk.Button(
+            r5,
+            text="Đang: Chỉ Mic" if self._mic_only else "Chỉ Mic (Tắt Cam)",
+            command=self._toggle_mic_only,
+        )
+        self.mic_only_btn.pack(side="left", expand=True, fill="x", padx=1)
+        ttk.Button(r5, text="Tắt OLED", command=self._toggle_blackout).pack(side="left", expand=True, fill="x", padx=1)
 
         ttk.Checkbutton(
             ctrl_card,
@@ -842,16 +851,18 @@ class ReceiverGUI:
     def _apply_saved_iphone_settings(self) -> None:
         if not self.session.is_connected or not self._auto_apply_var.get():
             return
-        self.session.send_control("switch_camera", string_value=self._iphone_camera)
-        self.session.send_control("set_resolution", string_value=self._iphone_resolution, int_value=self._iphone_fps)
-        self.session.send_control("set_orientation", string_value=self._iphone_orientation)
-        mbps = round(self._bitrate_var.get() * 2) / 2.0
-        self.session.send_control("set_bitrate", float_value=mbps)
+        self.session.send_control("set_mic_only", bool_value=self._mic_only)
         self.session.send_control("set_gain", float_value=float(round(self._iphone_gain_var.get())))
         self.session.send_control("lock_back_mic" if self._iphone_mic == "back" else "lock_bottom_mic")
-        self.session.send_control("set_mirror", bool_value=self._mirrored)
-        self.session.send_control("set_af_ae_lock", bool_value=self._af_ae_locked)
-        self.session.send_control("request_keyframe")
+        if not self._mic_only:
+            self.session.send_control("switch_camera", string_value=self._iphone_camera)
+            self.session.send_control("set_resolution", string_value=self._iphone_resolution, int_value=self._iphone_fps)
+            self.session.send_control("set_orientation", string_value=self._iphone_orientation)
+            mbps = round(self._bitrate_var.get() * 2) / 2.0
+            self.session.send_control("set_bitrate", float_value=mbps)
+            self.session.send_control("set_mirror", bool_value=self._mirrored)
+            self.session.send_control("set_af_ae_lock", bool_value=self._af_ae_locked)
+            self.session.send_control("request_keyframe")
 
     @staticmethod
     def _get_pc_lan_ip() -> str:
@@ -980,6 +991,13 @@ class ReceiverGUI:
         self._mic_muted = not self._mic_muted
         self.session.send_control("set_mute", bool_value=self._mic_muted)
 
+    def _toggle_mic_only(self) -> None:
+        self._mic_only = not self._mic_only
+        self.mic_only_btn.config(text="Đang: Chỉ Mic" if self._mic_only else "Chỉ Mic (Tắt Cam)")
+        self._applying_saved_until = time.monotonic() + 1.2
+        self.session.send_control("set_mic_only", bool_value=self._mic_only)
+        self._schedule_save_settings()
+
     def _toggle_blackout(self) -> None:
         self._blackout = not self._blackout
         self.session.send_control("set_blackout", bool_value=self._blackout)
@@ -1104,9 +1122,30 @@ class ReceiverGUI:
             if not self._wifi_ip_var.get().strip():
                 self._wifi_ip_var.set(items[0])
 
-        # 2. Draw latest preview frame
+        # 2. Draw latest preview frame (or clean Audio-Only screen when Camera is OFF)
         rgb = self.session.pop_preview_rgb()
-        if rgb is not None:
+        if self.session.is_connected and self._mic_only:
+            if not self._showing_mic_only_canvas:
+                self._showing_mic_only_canvas = True
+                self._photo_image = None
+                cw = max(320, self.preview_canvas.winfo_width())
+                ch = max(180, self.preview_canvas.winfo_height())
+                self.preview_canvas.delete("all")
+                self.preview_canvas.create_text(
+                    cw // 2,
+                    ch // 2,
+                    text=(
+                        "🎙️ CHẾ ĐỘ CHỈ MICRO CHƠI GAME\n\n"
+                        "Camera iPhone đã tắt hoàn toàn (tiêu tốn <1% CPU)\n"
+                        "Bạn có thể bấm nút nguồn KHÓA TẮT MÀN HÌNH iPhone\n"
+                        "Micro vẫn chạy ngầm liên tục cho Discord & Game!"
+                    ),
+                    fill="#4ade80",
+                    font=("Segoe UI", 12, "bold"),
+                    justify="center",
+                )
+        elif rgb is not None:
+            self._showing_mic_only_canvas = False
             cw = max(320, self.preview_canvas.winfo_width())
             ch = max(180, self.preview_canvas.winfo_height())
             img = Image.fromarray(rgb)
@@ -1130,15 +1169,28 @@ class ReceiverGUI:
             if time.monotonic() >= self._applying_saved_until:
                 self._mirrored = bool(st.get("mirrored", self._mirrored))
                 self._af_ae_locked = bool(st.get("afAeLocked", self._af_ae_locked))
+                if "micOnly" in st:
+                    new_mic_only = bool(st["micOnly"])
+                    if new_mic_only != self._mic_only:
+                        self._mic_only = new_mic_only
+                        self.mic_only_btn.config(text="Đang: Chỉ Mic" if self._mic_only else "Chỉ Mic (Tắt Cam)")
             self._mic_muted = bool(st.get("micMuted", self._mic_muted))
             self._blackout = bool(st.get("blackout", self._blackout))
-            self.tele_lbl.config(
-                text=(
-                    f"Video: {self.session.video_width}x{self.session.video_height} "
-                    f"{self.session.decoded_fps:.0f}fps ({st.get('actualBitrateMbps', 0):.1f} Mbps) | "
-                    f"Pin: {st.get('batteryPercent', 0)}% | Nhiệt: {st.get('thermalState', '-')}"
+            if self._mic_only:
+                self.tele_lbl.config(
+                    text=(
+                        f"Chỉ Mic (Cam Tắt) • Audio 48kHz ({st.get('actualBitrateMbps', 0):.2f} Mbps) | "
+                        f"Pin: {st.get('batteryPercent', 0)}% | Nhiệt: {st.get('thermalState', '-')}"
+                    )
                 )
-            )
+            else:
+                self.tele_lbl.config(
+                    text=(
+                        f"Video: {self.session.video_width}x{self.session.video_height} "
+                        f"{self.session.decoded_fps:.0f}fps ({st.get('actualBitrateMbps', 0):.1f} Mbps) | "
+                        f"Pin: {st.get('batteryPercent', 0)}% | Nhiệt: {st.get('thermalState', '-')}"
+                    )
+                )
             mic_ori = str(st.get("micActiveOrientation", "-"))
             mic_name = st.get("micActiveName", "-")
             mic_loc = st.get("micActiveLocation", "-")

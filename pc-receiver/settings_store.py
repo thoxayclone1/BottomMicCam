@@ -24,6 +24,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "iphone_bitrate_mbps": 6.0,
     "iphone_gain_db": 6,
     "iphone_mic": "bottom",
+    "iphone_mic_only": False,
     "iphone_mirrored": False,
     "iphone_af_ae_locked": False,
     "window_geometry": "",

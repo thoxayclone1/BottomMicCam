@@ -97,6 +97,7 @@ final class BottomMicAudioEngine {
 
     private var routeObserver: NSObjectProtocol?
     private var interruptionObserver: NSObjectProtocol?
+    private var configChangeObserver: NSObjectProtocol?
     private var lastMeterNotifyTime: CFTimeInterval = 0
 
     init() {
@@ -106,6 +107,7 @@ final class BottomMicAudioEngine {
     deinit {
         if let routeObserver { NotificationCenter.default.removeObserver(routeObserver) }
         if let interruptionObserver { NotificationCenter.default.removeObserver(interruptionObserver) }
+        if let configChangeObserver { NotificationCenter.default.removeObserver(configChangeObserver) }
         stop()
     }
 
@@ -258,6 +260,23 @@ final class BottomMicAudioEngine {
             self?.processInputBuffer(buffer, at: audioTime, targetFormat: targetFloatFormat)
         }
 
+        // Keep engine alive if iOS changes hardware IO buffer size on screen lock
+        if let existing = configChangeObserver {
+            NotificationCenter.default.removeObserver(existing)
+        }
+        configChangeObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.audioQueue.asyncAfter(deadline: .now() + 0.15) {
+                if self.isRunning && !self.engine.isRunning {
+                    self.restartLocked()
+                }
+            }
+        }
+
         do {
             engine.prepare()
             try engine.start()
@@ -295,7 +314,8 @@ final class BottomMicAudioEngine {
             let mode: AVAudioSession.Mode = (preset == .measurement) ? .measurement : .default
             try session.setCategory(.playAndRecord, mode: mode, options: [.defaultToSpeaker, .mixWithOthers])
             try? session.setPreferredSampleRate(StreamConstants.audioSampleRate)
-            try? session.setPreferredIOBufferDuration(0.010)
+            // 20 ms matches our 960-sample PCM packets AND iOS lock-screen background power profile
+            try? session.setPreferredIOBufferDuration(0.020)
             try? session.setPreferredInputNumberOfChannels(1)
             try session.setActive(true, options: [])
         } catch {
