@@ -10,7 +10,7 @@ on:
 
 jobs:
   build-ios-ipa:
-    runs-on: macos-15-intel
+    runs-on: macos-latest
 
     steps:
       - name: Checkout repository
@@ -21,8 +21,26 @@ jobs:
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
 
-      - name: Install XcodeGen and ldid
-        run: HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 brew install xcodegen ldid
+      - name: Install prebuilt XcodeGen and Procursus ldid
+        run: |
+          set -e
+          mkdir -p "$HOME/.local/bin"
+          curl -fSL "https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip" -o /tmp/xcodegen.zip
+          unzip -q -o /tmp/xcodegen.zip -d /tmp/xcodegen
+          chmod +x /tmp/xcodegen/xcodegen/bin/xcodegen
+          ln -sf /tmp/xcodegen/xcodegen/bin/xcodegen "$HOME/.local/bin/xcodegen"
+
+          ARCH=$(uname -m)
+          if [ "$ARCH" = "arm64" ]; then
+            LDID_ASSET="ldid_macosx_arm64"
+          else
+            LDID_ASSET="ldid_macosx_x86_64"
+          fi
+          curl -fSL "https://github.com/ProcursusTeam/ldid/releases/latest/download/${LDID_ASSET}" -o "$HOME/.local/bin/ldid"
+          chmod +x "$HOME/.local/bin/ldid"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/xcodegen" --version
+          "$HOME/.local/bin/ldid" 2>&1 | head -n 3 || true
 
       - name: Generate Xcode project
         working-directory: ios
