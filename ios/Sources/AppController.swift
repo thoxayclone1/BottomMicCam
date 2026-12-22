@@ -123,11 +123,15 @@ final class AppController: ObservableObject {
     @Published var batteryPercent: Int = 100
     @Published var batteryCharging: Bool = false
     @Published var blackoutMode: Bool = false
+    @Published var pipAutoEnabled: Bool = true
+    @Published var isPiPActive: Bool = false
+    @Published var multitaskingCameraReady: Bool = false
     @Published var permissionsGranted: Bool = false
     @Published var permissionError: String?
 
     let cameraEngine = CameraCaptureEngine()
     let horizonMonitor = HorizonLevelMonitor()
+    private let pipManager = WebcamPiPManager()
     private let audioEngine = BottomMicAudioEngine()
     private let encoder = H264HardwareEncoder()
     private let server = StreamServer()
@@ -138,6 +142,8 @@ final class AppController: ObservableObject {
     private var toastHideTask: Task<Void, Never>?
     private var bgObserver: NSObjectProtocol?
     private var fgObserver: NSObjectProtocol?
+    private var resignObserver: NSObjectProtocol?
+    private var savedBrightness: CGFloat? = nil
     private let metrics = StreamMetricsCounter()
     private var isStarted = false
 
@@ -156,9 +162,21 @@ final class AppController: ObservableObject {
     deinit {
         if let bgObserver { NotificationCenter.default.removeObserver(bgObserver) }
         if let fgObserver { NotificationCenter.default.removeObserver(fgObserver) }
+        if let resignObserver { NotificationCenter.default.removeObserver(resignObserver) }
     }
 
     private func registerLifecycleObservers() {
+        resignObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                // Never leave user's phone stuck at 0% brightness when switching to another app
+                self?.restoreScreenBrightnessIfNeeded()
+            }
+        }
+
         bgObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.didEnterBackgroundNotification,
             object: nil,
@@ -166,6 +184,7 @@ final class AppController: ObservableObject {
         ) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
+                self.restoreScreenBrightnessIfNeeded()
                 // In Mic-Only mode, keep audio streaming alive cleanly in background/lock-screen
                 if self.appMode == .micOnly {
                     self.cameraEngine.stop()
@@ -182,16 +201,21 @@ final class AppController: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 self.audioEngine.reassertPreferredMic()
+                if self.blackoutMode && self.appMode == .webcam {
+                    self.dimScreenBrightnessForBlackout()
+                }
                 if self.appMode == .webcam && self.permissionsGranted {
-                    self.cameraEngine.start(
-                        lens: self.selectedLens,
-                        resolution: self.resolution,
-                        fps: self.targetFPS,
-                        orientation: self.orientation,
-                        mirrored: self.mirrored,
-                        stabilization: .off,
-                        videoHDR: false
-                    )
+                    if !self.isPiPActive {
+                        self.cameraEngine.start(
+                            lens: self.selectedLens,
+                            resolution: self.resolution,
+                            fps: self.targetFPS,
+                            orientation: self.orientation,
+                            mirrored: self.mirrored,
+                            stabilization: .off,
+                            videoHDR: false
+                        )
+                    }
                     self.encoder.requestKeyFrame()
                 }
             }
@@ -272,6 +296,17 @@ final class AppController: ObservableObject {
                 self.activeHardwareResText = "\(resTag) \(hw.activeFPS)fps"
                 self.activeStabilizationText = hw.activeStabilization
                 self.activeHDRText = hw.activeVideoHDR ? "HDR" : "SDR"
+                self.multitaskingCameraReady = hw.multitaskingCameraEnabled
+            }
+        }
+
+        pipManager.onPiPStateChanged = { [weak self] active, msg in
+            Task { @MainActor in
+                guard let self else { return }
+                self.isPiPActive = active
+                if let msg {
+                    self.showToast(msg, isError: !active && msg.contains("Không"))
+                }
             }
         }
 
@@ -406,7 +441,8 @@ final class AppController: ObservableObject {
         switch newMode {
         case .micOnly:
             appMode = .micOnly
-            blackoutMode = false
+            setBlackout(false)
+            pipManager.setAutoStart(false)
             horizonMonitor.stop()
             metrics.setStreaming(video: false, audio: true)
             // Completely stop camera sensor & H.264 encoder to save heat/battery & allow screen lock!
@@ -418,7 +454,8 @@ final class AppController: ObservableObject {
 
         case .vlog:
             appMode = .vlog
-            blackoutMode = false
+            setBlackout(false)
+            pipManager.setAutoStart(false)
             UIApplication.shared.isIdleTimerDisabled = true
             metrics.setStreaming(video: false, audio: false)
             if showHorizonLevel { horizonMonitor.start() }
@@ -462,6 +499,7 @@ final class AppController: ObservableObject {
                 stabilization: .off,
                 videoHDR: false
             )
+            pipManager.setAutoStart(pipAutoEnabled)
             encoder.updateParameters(fps: targetFPS, bitrateMbps: bitrateMbps)
             encoder.requestKeyFrame()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
@@ -631,10 +669,32 @@ final class AppController: ObservableObject {
         guard !isRecordingVlog else { return }
         orientation = newOrientation
         cameraEngine.setOrientation(newOrientation)
+        pipManager.updateAspect(isPortrait: newOrientation.isPortrait)
         if appMode == .webcam {
             encoder.requestKeyFrame()
         }
         pushStatusToPC()
+    }
+
+    func attachPiPSourceView(_ view: UIView) {
+        pipManager.configure(
+            sourceView: view,
+            captureSession: cameraEngine.session,
+            isPortrait: orientation.isPortrait,
+            autoStart: (appMode == .webcam) && pipAutoEnabled
+        )
+    }
+
+    func setPiPAutoEnabled(_ enabled: Bool) {
+        pipAutoEnabled = enabled
+        pipManager.setAutoStart(enabled && appMode == .webcam)
+    }
+
+    func triggerPiPNow() {
+        guard appMode == .webcam else { return }
+        if !pipManager.startPiP() {
+            showToast("Hãy đảm bảo bật Hình trong hình trong Cài đặt iPhone (Cài đặt chung → Hình trong hình)", isError: true)
+        }
     }
 
     func toggleMirror() {
@@ -706,8 +766,31 @@ final class AppController: ObservableObject {
     }
 
     func toggleBlackout() {
-        blackoutMode.toggle()
+        setBlackout(!blackoutMode)
+    }
+
+    func setBlackout(_ enabled: Bool) {
+        blackoutMode = enabled
+        if enabled {
+            dimScreenBrightnessForBlackout()
+        } else {
+            restoreScreenBrightnessIfNeeded()
+        }
         pushStatusToPC()
+    }
+
+    private func dimScreenBrightnessForBlackout() {
+        if savedBrightness == nil {
+            savedBrightness = UIScreen.main.brightness
+        }
+        UIScreen.main.brightness = 0.0
+    }
+
+    private func restoreScreenBrightnessIfNeeded() {
+        if let prev = savedBrightness {
+            UIScreen.main.brightness = prev
+            savedBrightness = nil
+        }
     }
 
     private func showToast(_ message: String, isError: Bool) {
@@ -787,8 +870,7 @@ final class AppController: ObservableObject {
             selectBackMic()
         case "set_blackout":
             if appMode == .webcam, let b = cmd.boolValue {
-                blackoutMode = b
-                pushStatusToPC()
+                setBlackout(b)
             }
         case "request_keyframe":
             if appMode == .webcam {

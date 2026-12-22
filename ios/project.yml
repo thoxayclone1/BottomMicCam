@@ -27,14 +27,15 @@ targets:
       - path: Resources
         excludes:
           - Info.plist
+          - BottomMicCam.entitlements
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.bottommiccam.app
         PRODUCT_NAME: BottomMicCam
         INFOPLIST_FILE: Resources/Info.plist
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        MARKETING_VERSION: "1.2.0"
-        CURRENT_PROJECT_VERSION: "5"
+        MARKETING_VERSION: "1.3.0"
+        CURRENT_PROJECT_VERSION: "6"
         GENERATE_INFOPLIST_FILE: NO
         SWIFT_EMIT_LOC_STRINGS: NO
     dependencies:

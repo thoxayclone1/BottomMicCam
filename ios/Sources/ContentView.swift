@@ -20,10 +20,19 @@ struct ContentView: View {
         ZStack {
             Color.black.ignoresSafeArea()
 
+            // Keep mainInterface mounted underneath OLED Blackout (with previewLayer hidden)
+            // so PiP sourceView stays intact and waking is instantaneous.
+            mainInterface
+                .allowsHitTesting(!(controller.blackoutMode && controller.appMode == .webcam))
+
             if controller.blackoutMode && controller.appMode == .webcam {
-                oledBlackoutOverlay
-            } else {
-                mainInterface
+                OLEDBlackoutOverlayView(
+                    isConnected: controller.isConnected,
+                    statusLine: "\(controller.resolution.rawValue) \(Int(controller.actualFPS))fps • \(shortMicBadge(controller.activeMicOrientation)) • Pin \(controller.batteryPercent)%",
+                    onUnlock: {
+                        controller.setBlackout(false)
+                    }
+                )
             }
         }
         .preferredColorScheme(.dark)
@@ -46,10 +55,17 @@ struct ContentView: View {
                 if controller.appMode == .micOnly {
                     micOnlyDashboard
                 } else {
-                    CameraPreviewView(session: controller.cameraEngine.session) { devicePt, viewPt in
-                        controller.tapToFocus(normalizedPoint: devicePt)
-                        showFocusReticle(at: viewPt)
-                    }
+                    CameraPreviewView(
+                        session: controller.cameraEngine.session,
+                        hidePreviewLayer: controller.blackoutMode && controller.appMode == .webcam,
+                        onViewReady: { view in
+                            controller.attachPiPSourceView(view)
+                        },
+                        onTapFocus: { devicePt, viewPt in
+                            controller.tapToFocus(normalizedPoint: devicePt)
+                            showFocusReticle(at: viewPt)
+                        }
+                    )
                     .ignoresSafeArea()
 
                     // Pro Vlog overlays: Rule-of-Thirds 3x3 Grid & Live Gyro Horizon Level
@@ -403,15 +419,32 @@ struct ContentView: View {
                 )
             }
 
-            // OLED Blackout button (Webcam mode only)
+            // PiP + OLED Blackout buttons (Webcam mode only)
             if controller.appMode == .webcam {
+                Button {
+                    activeDrawer = nil
+                    controller.triggerPiPNow()
+                } label: {
+                    VStack(spacing: 2) {
+                        Image(systemName: "pip.enter")
+                            .font(.system(size: 14))
+                        Text("PiP")
+                            .font(.system(size: 9, weight: .semibold))
+                    }
+                    .frame(width: 40, height: 42)
+                    .background(controller.isPiPActive ? Color.cyan.opacity(0.35) : Color.black.opacity(0.75))
+                    .foregroundColor(.cyan)
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.cyan.opacity(0.4), lineWidth: 1))
+                }
+
                 Button {
                     activeDrawer = nil
                     controller.toggleBlackout()
                 } label: {
                     VStack(spacing: 2) {
                         Image(systemName: "moon.fill")
-                            .font(.system(size: 15))
+                            .font(.system(size: 14))
                         Text("Tắt màn")
                             .font(.system(size: 9, weight: .semibold))
                     }
@@ -914,6 +947,22 @@ struct ContentView: View {
                 )
             }
 
+            Toggle(isOn: Binding(
+                get: { controller.pipAutoEnabled },
+                set: { controller.setPiPAutoEnabled($0) }
+            )) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Tự bật PiP khi chuyển sang app khác")
+                        .font(.caption.bold())
+                    Text(controller.multitaskingCameraReady
+                         ? "Multitasking Camera: Sẵn sàng ✓ (TrollStore)"
+                         : "Thu nhỏ cửa sổ PiP giữ Webcam khi thoát app")
+                        .font(.caption2)
+                        .foregroundColor(controller.multitaskingCameraReady ? .green : .secondary)
+                }
+            }
+            .toggleStyle(.switch)
+
             VStack(alignment: .leading, spacing: 4) {
                 Text("Trạng thái: \(controller.peerDescription)")
                     .font(.caption.bold())
@@ -1046,34 +1095,6 @@ struct ContentView: View {
         .background(Color.black.ignoresSafeArea())
     }
 
-    // MARK: - OLED Blackout Overlay
-
-    private var oledBlackoutOverlay: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
-
-            VStack(spacing: 10) {
-                Circle()
-                    .fill(controller.isConnected ? Color.green.opacity(0.35) : Color.orange.opacity(0.35))
-                    .frame(width: 8, height: 8)
-                Text("CHẾ ĐỘ TẮT MÀN HÌNH OLED (ĐANG STREAM)")
-                    .font(.caption2.monospaced())
-                    .foregroundColor(Color.white.opacity(0.22))
-                Text("\(controller.resolution.rawValue) \(Int(controller.actualFPS))fps • Mic: \(controller.activeMicOrientation) • Pin \(controller.batteryPercent)%")
-                    .font(.caption2.monospacedDigit())
-                    .foregroundColor(Color.white.opacity(0.18))
-                Text("Chạm 2 lần vào màn hình để bật lại giao diện")
-                    .font(.caption2)
-                    .foregroundColor(Color.white.opacity(0.16))
-                    .padding(.top, 8)
-            }
-        }
-        .contentShape(Rectangle())
-        .onTapGesture(count: 2) {
-            controller.toggleBlackout()
-        }
-    }
-
     // MARK: - Helpers
 
     private func vlogPresetButton(_ title: String, res: VideoResolution, fps: Int) -> some View {
@@ -1162,6 +1183,129 @@ struct ContentView: View {
                     .offset(x: max(0, geo.size.width * peakNorm - 2))
             }
         }
+    }
+}
+
+/// Pitch-black OLED blackout overlay with 0% brightness and an anti-accidental-touch
+/// 3-second hold-to-unlock padlock in the center (all stray touches/grabs are ignored).
+private struct OLEDBlackoutOverlayView: View {
+    let isConnected: Bool
+    let statusLine: String
+    let onUnlock: () -> Void
+
+    private let deadZoneSeconds: Double = 0.4
+    private let requiredHoldSeconds: Double = 3.0
+
+    @State private var isPressingPadlock: Bool = false
+    @State private var holdElapsed: Double = 0.0
+    @State private var holdTimer: Timer? = nil
+
+    private var visualProgress: Double {
+        guard holdElapsed > deadZoneSeconds else { return 0.0 }
+        return min(1.0, (holdElapsed - deadZoneSeconds) / (requiredHoldSeconds - deadZoneSeconds))
+    }
+
+    var body: some View {
+        ZStack {
+            // Absorb every stray touch/grab anywhere else on the screen silently
+            Color.black
+                .ignoresSafeArea()
+                .contentShape(Rectangle())
+
+            VStack(spacing: 18) {
+                VStack(spacing: 6) {
+                    Circle()
+                        .fill(isConnected ? Color.green.opacity(0.25) : Color.orange.opacity(0.25))
+                        .frame(width: 7, height: 7)
+                    Text("TẮT MÀN HÌNH OLED (ĐANG STREAM)")
+                        .font(.caption2.monospaced())
+                        .foregroundColor(Color.white.opacity(0.16))
+                    Text(statusLine)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundColor(Color.white.opacity(0.13))
+                }
+
+                // Dedicated small center padlock target: must hold steadily for 3.0 seconds
+                ZStack {
+                    Circle()
+                        .stroke(Color.white.opacity(visualProgress > 0 ? 0.22 : 0.10), lineWidth: 2)
+                        .frame(width: 82, height: 82)
+
+                    if visualProgress > 0 {
+                        Circle()
+                            .trim(from: 0, to: visualProgress)
+                            .stroke(Color.yellow.opacity(0.75), style: StrokeStyle(lineWidth: 3.5, lineCap: .round))
+                            .frame(width: 82, height: 82)
+                            .rotationEffect(.degrees(-90))
+                    }
+
+                    VStack(spacing: 4) {
+                        Image(systemName: visualProgress > 0 ? "lock.open.fill" : "lock.fill")
+                            .font(.system(size: 20))
+                            .foregroundColor(visualProgress > 0 ? Color.yellow.opacity(0.8) : Color.white.opacity(0.18))
+                        if visualProgress > 0 {
+                            let remain = max(0.0, requiredHoldSeconds - holdElapsed)
+                            Text(String(format: "%.1fs", remain))
+                                .font(.caption2.monospacedDigit().bold())
+                                .foregroundColor(Color.yellow.opacity(0.8))
+                        }
+                    }
+                }
+                .contentShape(Circle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { value in
+                            // Cancel immediately if finger slides off the padlock while adjusting phone
+                            let dist = hypot(value.translation.width, value.translation.height)
+                            if dist > 55 {
+                                cancelHold()
+                                return
+                            }
+                            if !isPressingPadlock {
+                                beginHold()
+                            }
+                        }
+                        .onEnded { _ in
+                            cancelHold()
+                        }
+                )
+
+                Text(visualProgress > 0 ? "Tiếp tục giữ yên để mở màn hình..." : "Giữ lì biểu tượng khóa 3 giây (hoặc bấm trên PC) để mở lại")
+                    .font(.caption2)
+                    .foregroundColor(visualProgress > 0 ? Color.yellow.opacity(0.65) : Color.white.opacity(0.14))
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 28)
+            }
+        }
+        .onDisappear {
+            cancelHold()
+        }
+    }
+
+    private func beginHold() {
+        isPressingPadlock = true
+        holdElapsed = 0.0
+        holdTimer?.invalidate()
+        let start = Date()
+        holdTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { timer in
+            let elapsed = Date().timeIntervalSince(start)
+            holdElapsed = elapsed
+            if elapsed >= requiredHoldSeconds {
+                timer.invalidate()
+                holdTimer = nil
+                isPressingPadlock = false
+                holdElapsed = 0.0
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+                onUnlock()
+            }
+        }
+    }
+
+    private func cancelHold() {
+        isPressingPadlock = false
+        holdElapsed = 0.0
+        holdTimer?.invalidate()
+        holdTimer = nil
     }
 }
 

@@ -21,8 +21,8 @@ jobs:
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
 
-      - name: Install XcodeGen
-        run: HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
+      - name: Install XcodeGen and ldid
+        run: HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 brew install xcodegen ldid
 
       - name: Generate Xcode project
         working-directory: ios
@@ -44,12 +44,16 @@ jobs:
             PROVISIONING_PROFILE_SPECIFIER="" \
             DEVELOPMENT_TEAM=""
 
-      - name: Package .ipa for TrollStore
+      - name: Package .ipa with TrollStore entitlements
         working-directory: ios
         run: |
           rm -rf Payload BottomMicCam-TrollStore.ipa
           mkdir -p Payload
           cp -R "build/BottomMicCam.xcarchive/Products/Applications/BottomMicCam.app" Payload/
+          rm -rf "Payload/BottomMicCam.app/_CodeSignature"
+          ldid -SResources/BottomMicCam.entitlements "Payload/BottomMicCam.app/BottomMicCam"
+          echo "=== Embedded Entitlements ==="
+          ldid -e "Payload/BottomMicCam.app/BottomMicCam"
           zip -9 -r BottomMicCam-TrollStore.ipa Payload
           rm -rf Payload
           ls -lh BottomMicCam-TrollStore.ipa

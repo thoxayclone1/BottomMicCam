@@ -33,18 +33,25 @@ final class PreviewContainerView: UIView {
 
 struct CameraPreviewView: UIViewRepresentable {
     let session: AVCaptureSession
+    let hidePreviewLayer: Bool
+    let onViewReady: (UIView) -> Void
     let onTapFocus: (CGPoint, CGPoint) -> Void
 
     func makeUIView(context: Context) -> PreviewContainerView {
         let view = PreviewContainerView()
         view.previewLayer.session = session
         view.previewLayer.videoGravity = .resizeAspectFill
+        view.previewLayer.isHidden = hidePreviewLayer
         view.onTapFocus = onTapFocus
+        DispatchQueue.main.async {
+            onViewReady(view)
+        }
         return view
     }
 
     func updateUIView(_ uiView: PreviewContainerView, context: Context) {
         uiView.previewLayer.session = session
+        uiView.previewLayer.isHidden = hidePreviewLayer
         uiView.onTapFocus = onTapFocus
         if let connection = uiView.previewLayer.connection {
             let interfaceOrientation = uiView.window?.windowScene?.interfaceOrientation ?? .portrait

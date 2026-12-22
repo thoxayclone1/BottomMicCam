@@ -10,6 +10,8 @@ struct CameraHardwareStatus {
     let activeStabilization: String
     let activeVideoHDR: Bool
     let hasTelephoto: Bool
+    let multitaskingCameraSupported: Bool
+    let multitaskingCameraEnabled: Bool
 }
 
 /// Video-only AVCaptureSession engine supporting BOTH ultra-low-latency PC Webcam streaming
@@ -321,6 +323,12 @@ final class CameraCaptureEngine: NSObject {
             }
         }
 
+        if #available(iOS 16.0, *) {
+            if session.isMultitaskingCameraAccessSupported {
+                session.isMultitaskingCameraAccessEnabled = true
+            }
+        }
+
         configureFormatAndFrameRateLocked(device: device)
         applyConnectionSettingsLocked()
         session.commitConfiguration()
@@ -524,13 +532,22 @@ final class CameraCaptureEngine: NSObject {
         default: stabLabel = "Tắt (OIS quang)"
         }
 
+        var multiSupported = false
+        var multiEnabled = false
+        if #available(iOS 16.0, *) {
+            multiSupported = session.isMultitaskingCameraAccessSupported
+            multiEnabled = session.isMultitaskingCameraAccessEnabled
+        }
+
         let status = CameraHardwareStatus(
             activeWidth: dims.width,
             activeHeight: dims.height,
             activeFPS: actualFPS,
             activeStabilization: stabLabel,
             activeVideoHDR: device.isVideoHDREnabled,
-            hasTelephoto: hasTele
+            hasTelephoto: hasTele,
+            multitaskingCameraSupported: multiSupported,
+            multitaskingCameraEnabled: multiEnabled
         )
         DispatchQueue.main.async { [weak self] in
             self?.onHardwareStatusChanged?(status)
