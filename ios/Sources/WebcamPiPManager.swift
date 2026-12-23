@@ -26,6 +26,56 @@ private final class PiPSampleBufferView: UIView {
     }
 }
 
+/// Thread-safe non-isolated frame sink for feeding CMSampleBuffers into PiP's AVSampleBufferDisplayLayer.
+private final class PiPFrameSink {
+    private let lock = NSLock()
+    private var active: Bool = false
+    private weak var displayLayer: AVSampleBufferDisplayLayer?
+
+    var isActive: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return active
+    }
+
+    func setDisplayLayer(_ layer: AVSampleBufferDisplayLayer?) {
+        lock.lock()
+        displayLayer = layer
+        lock.unlock()
+    }
+
+    func setActive(_ isActive: Bool) {
+        lock.lock()
+        active = isActive
+        lock.unlock()
+    }
+
+    func enqueueIfNeeded(_ sampleBuffer: CMSampleBuffer) {
+        lock.lock()
+        let running = active
+        let layer = displayLayer
+        lock.unlock()
+
+        guard running, let layer else { return }
+
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: true) {
+            let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
+            CFDictionarySetValue(
+                dict,
+                Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+                Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
+            )
+        }
+
+        if layer.status == .failed {
+            layer.flush()
+        }
+        if layer.isReadyForMoreMediaData {
+            layer.enqueue(sampleBuffer)
+        }
+    }
+}
+
 /// Manages Video-Call Picture-in-Picture (PiP) safely using AVSampleBufferDisplayLayer.
 @MainActor
 final class WebcamPiPManager: NSObject {
@@ -33,19 +83,14 @@ final class WebcamPiPManager: NSObject {
     private var videoCallVC: AVPictureInPictureVideoCallViewController?
     private var sampleBufferView: PiPSampleBufferView?
     private weak var attachedSourceView: UIView?
-
-    private let activeLock = NSLock()
-    private var _isActive = false
-    private weak var _displayLayerRef: AVSampleBufferDisplayLayer?
+    private let frameSink = PiPFrameSink()
 
     var isSupported: Bool {
         AVPictureInPictureController.isPictureInPictureSupported()
     }
 
     nonisolated var isPiPActiveThreadSafe: Bool {
-        activeLock.lock()
-        defer { activeLock.unlock() }
-        return _isActive
+        frameSink.isActive
     }
 
     var onPiPStateChanged: ((Bool, String?) -> Void)?
@@ -85,10 +130,7 @@ final class WebcamPiPManager: NSObject {
         self.videoCallVC = callVC
         self.sampleBufferView = sbView
         self.pipController = controller
-
-        activeLock.lock()
-        self._displayLayerRef = sbView.displayLayer
-        activeLock.unlock()
+        self.frameSink.setDisplayLayer(sbView.displayLayer)
     }
 
     func setAutoStart(_ enabled: Bool) {
@@ -118,55 +160,25 @@ final class WebcamPiPManager: NSObject {
 
     /// Called from videoOutputQueue only when PiP window is visible; renders frames with zero main-thread lock.
     nonisolated func enqueueSampleBufferIfNeeded(_ sampleBuffer: CMSampleBuffer) {
-        activeLock.lock()
-        let active = _isActive
-        let layer = _displayLayerRef
-        activeLock.unlock()
-
-        guard active, let displayLayer = layer else { return }
-
-        // Display immediately in PiP window
-        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: true) {
-            let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
-            CFDictionarySetValue(
-                dict,
-                Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
-                Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
-            )
-        }
-
-        if displayLayer.status == .failed {
-            displayLayer.flush()
-        }
-        if displayLayer.isReadyForMoreMediaData {
-            displayLayer.enqueue(sampleBuffer)
-        }
-    }
-
-    private func setActiveFlag(_ active: Bool) {
-        activeLock.lock()
-        _isActive = active
-        activeLock.unlock()
+        frameSink.enqueueIfNeeded(sampleBuffer)
     }
 }
 
 extension WebcamPiPManager: AVPictureInPictureControllerDelegate {
     nonisolated func pictureInPictureControllerWillStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
-        Task { @MainActor in
-            self.setActiveFlag(true)
-        }
+        frameSink.setActive(true)
     }
 
     nonisolated func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        frameSink.setActive(true)
         Task { @MainActor in
-            self.setActiveFlag(true)
             self.onPiPStateChanged?(true, "Đang chạy Webcam PiP (có thể mở app khác)")
         }
     }
 
     nonisolated func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        frameSink.setActive(false)
         Task { @MainActor in
-            self.setActiveFlag(false)
             self.sampleBufferView?.displayLayer.flushAndRemoveImage()
             self.onPiPStateChanged?(false, nil)
         }
@@ -176,8 +188,8 @@ extension WebcamPiPManager: AVPictureInPictureControllerDelegate {
         _ pictureInPictureController: AVPictureInPictureController,
         failedToStartPictureInPictureWithError error: Error
     ) {
+        frameSink.setActive(false)
         Task { @MainActor in
-            self.setActiveFlag(false)
             self.onPiPStateChanged?(false, "Không bật được PiP: \(error.localizedDescription)")
         }
     }
