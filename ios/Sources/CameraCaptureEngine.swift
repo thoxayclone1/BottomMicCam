@@ -42,16 +42,54 @@ final class CameraCaptureEngine: NSObject {
     private var stabilization: StabilizationOption = .off
     private var videoHDRRequested: Bool = false
     private var whiteBalancePreset: WhiteBalancePreset = .auto
+    private var multitaskingRequested: Bool = false
 
     var onVideoFrame: ((CVPixelBuffer, CMTime) -> Void)?
     var onVideoSampleBuffer: ((CMSampleBuffer) -> Void)?
     var onHardwareStatusChanged: ((CameraHardwareStatus) -> Void)?
+
+    private var interruptionEndedObserver: NSObjectProtocol?
 
     override init() {
         super.init()
         // CRITICAL: Prevent AVCaptureSession from touching AVAudioSession at all
         session.automaticallyConfiguresApplicationAudioSession = false
         session.usesApplicationAudioSession = false
+
+        interruptionEndedObserver = NotificationCenter.default.addObserver(
+            forName: .AVCaptureSessionInterruptionEnded,
+            object: session,
+            queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.sessionQueue.async {
+                if !self.session.isRunning {
+                    self.session.startRunning()
+                }
+                self.publishHardwareStatusLocked()
+            }
+        }
+    }
+
+    deinit {
+        if let interruptionEndedObserver {
+            NotificationCenter.default.removeObserver(interruptionEndedObserver)
+        }
+    }
+
+    func setMultitaskingCameraEnabled(_ enabled: Bool) {
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            self.multitaskingRequested = enabled
+            if #available(iOS 16.0, *) {
+                self.session.beginConfiguration()
+                if self.session.isMultitaskingCameraAccessSupported {
+                    self.session.isMultitaskingCameraAccessEnabled = enabled
+                }
+                self.session.commitConfiguration()
+            }
+            self.publishHardwareStatusLocked()
+        }
     }
 
     func start(
@@ -325,7 +363,7 @@ final class CameraCaptureEngine: NSObject {
 
         if #available(iOS 16.0, *) {
             if session.isMultitaskingCameraAccessSupported {
-                session.isMultitaskingCameraAccessEnabled = true
+                session.isMultitaskingCameraAccessEnabled = multitaskingRequested
             }
         }
 

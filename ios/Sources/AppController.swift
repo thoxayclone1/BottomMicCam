@@ -123,7 +123,7 @@ final class AppController: ObservableObject {
     @Published var batteryPercent: Int = 100
     @Published var batteryCharging: Bool = false
     @Published var blackoutMode: Bool = false
-    @Published var pipAutoEnabled: Bool = true
+    @Published var pipAutoEnabled: Bool = false
     @Published var isPiPActive: Bool = false
     @Published var multitaskingCameraReady: Bool = false
     @Published var permissionsGranted: Bool = false
@@ -132,6 +132,7 @@ final class AppController: ObservableObject {
     let cameraEngine = CameraCaptureEngine()
     let horizonMonitor = HorizonLevelMonitor()
     private let pipManager = WebcamPiPManager()
+    private weak var pipSourceView: UIView?
     private let audioEngine = BottomMicAudioEngine()
     private let encoder = H264HardwareEncoder()
     private let server = StreamServer()
@@ -286,6 +287,7 @@ final class AppController: ObservableObject {
         let encoderRef = self.encoder
         let serverRef = self.server
         let recorderRef = self.vlogRecorder
+        let pipRef = self.pipManager
         let metricsRef = self.metrics
 
         cameraEngine.onHardwareStatusChanged = { [weak self] hw in
@@ -296,7 +298,7 @@ final class AppController: ObservableObject {
                 self.activeHardwareResText = "\(resTag) \(hw.activeFPS)fps"
                 self.activeStabilizationText = hw.activeStabilization
                 self.activeHDRText = hw.activeVideoHDR ? "HDR" : "SDR"
-                self.multitaskingCameraReady = hw.multitaskingCameraEnabled
+                self.multitaskingCameraReady = hw.multitaskingCameraSupported
             }
         }
 
@@ -313,6 +315,9 @@ final class AppController: ObservableObject {
         cameraEngine.onVideoSampleBuffer = { sampleBuffer in
             if recorderRef.isRecording {
                 recorderRef.appendVideo(sampleBuffer)
+            }
+            if pipRef.isPiPActiveThreadSafe {
+                pipRef.enqueueSampleBufferIfNeeded(sampleBuffer)
             }
         }
 
@@ -443,6 +448,7 @@ final class AppController: ObservableObject {
             appMode = .micOnly
             setBlackout(false)
             pipManager.setAutoStart(false)
+            cameraEngine.setMultitaskingCameraEnabled(false)
             horizonMonitor.stop()
             metrics.setStreaming(video: false, audio: true)
             // Completely stop camera sensor & H.264 encoder to save heat/battery & allow screen lock!
@@ -456,6 +462,7 @@ final class AppController: ObservableObject {
             appMode = .vlog
             setBlackout(false)
             pipManager.setAutoStart(false)
+            cameraEngine.setMultitaskingCameraEnabled(false)
             UIApplication.shared.isIdleTimerDisabled = true
             metrics.setStreaming(video: false, audio: false)
             if showHorizonLevel { horizonMonitor.start() }
@@ -500,6 +507,7 @@ final class AppController: ObservableObject {
                 videoHDR: false
             )
             pipManager.setAutoStart(pipAutoEnabled)
+            cameraEngine.setMultitaskingCameraEnabled(pipAutoEnabled)
             encoder.updateParameters(fps: targetFPS, bitrateMbps: bitrateMbps)
             encoder.requestKeyFrame()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
@@ -677,23 +685,49 @@ final class AppController: ObservableObject {
     }
 
     func attachPiPSourceView(_ view: UIView) {
-        pipManager.configure(
-            sourceView: view,
-            captureSession: cameraEngine.session,
-            isPortrait: orientation.isPortrait,
-            autoStart: (appMode == .webcam) && pipAutoEnabled
-        )
+        pipSourceView = view
+        if pipAutoEnabled && appMode == .webcam {
+            pipManager.configure(
+                sourceView: view,
+                isPortrait: orientation.isPortrait,
+                autoStart: true
+            )
+        }
     }
 
     func setPiPAutoEnabled(_ enabled: Bool) {
         pipAutoEnabled = enabled
-        pipManager.setAutoStart(enabled && appMode == .webcam)
+        let activeForWebcam = enabled && appMode == .webcam
+        cameraEngine.setMultitaskingCameraEnabled(activeForWebcam)
+        if activeForWebcam, let view = pipSourceView {
+            pipManager.configure(
+                sourceView: view,
+                isPortrait: orientation.isPortrait,
+                autoStart: true
+            )
+        } else {
+            pipManager.setAutoStart(false)
+        }
     }
 
     func triggerPiPNow() {
         guard appMode == .webcam else { return }
-        if !pipManager.startPiP() {
-            showToast("Hãy đảm bảo bật Hình trong hình trong Cài đặt iPhone (Cài đặt chung → Hình trong hình)", isError: true)
+        if !pipAutoEnabled {
+            pipAutoEnabled = true
+        }
+        cameraEngine.setMultitaskingCameraEnabled(true)
+        if let view = pipSourceView {
+            pipManager.configure(
+                sourceView: view,
+                isPortrait: orientation.isPortrait,
+                autoStart: true
+            )
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            guard let self else { return }
+            if !self.pipManager.startPiP() {
+                self.showToast("Bật 'Hình trong hình' trong Cài đặt chung của iPhone rồi thử lại.", isError: true)
+            }
         }
     }
 

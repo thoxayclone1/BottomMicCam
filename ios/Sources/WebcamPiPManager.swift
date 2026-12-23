@@ -1,20 +1,24 @@
 import AVFoundation
 import AVKit
+import CoreMedia
 import UIKit
 
-private final class PiPPreviewHostView: UIView {
+/// Hardware-accelerated display view backed by AVSampleBufferDisplayLayer.
+/// Unlike a second AVCaptureVideoPreviewLayer, this NEVER touches AVCaptureSession
+/// and therefore CANNOT deadlock the Main Thread or black out the main camera preview.
+private final class PiPSampleBufferView: UIView {
     override class var layerClass: AnyClass {
-        AVCaptureVideoPreviewLayer.self
+        AVSampleBufferDisplayLayer.self
     }
 
-    var previewLayer: AVCaptureVideoPreviewLayer {
-        layer as! AVCaptureVideoPreviewLayer
+    var displayLayer: AVSampleBufferDisplayLayer {
+        layer as! AVSampleBufferDisplayLayer
     }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         backgroundColor = .black
-        previewLayer.videoGravity = .resizeAspectFill
+        displayLayer.videoGravity = .resizeAspectFill
     }
 
     required init?(coder: NSCoder) {
@@ -22,37 +26,36 @@ private final class PiPPreviewHostView: UIView {
     }
 }
 
-/// Manages Video-Call Picture-in-Picture (PiP) so Webcam mode keeps capturing camera + mic
-/// when switching to another app on iPhone XS Max (requires multitasking-camera-access entitlement).
+/// Manages Video-Call Picture-in-Picture (PiP) safely using AVSampleBufferDisplayLayer.
 @MainActor
 final class WebcamPiPManager: NSObject {
     private var pipController: AVPictureInPictureController?
     private var videoCallVC: AVPictureInPictureVideoCallViewController?
-    private var pipPreviewView: PiPPreviewHostView?
+    private var sampleBufferView: PiPSampleBufferView?
     private weak var attachedSourceView: UIView?
+
+    private let activeLock = NSLock()
+    private var _isActive = false
+    private weak var _displayLayerRef: AVSampleBufferDisplayLayer?
 
     var isSupported: Bool {
         AVPictureInPictureController.isPictureInPictureSupported()
     }
 
-    var isPiPActive: Bool {
-        pipController?.isPictureInPictureActive ?? false
+    nonisolated var isPiPActiveThreadSafe: Bool {
+        activeLock.lock()
+        defer { activeLock.unlock() }
+        return _isActive
     }
 
-    var onPiPStateChanged: ((Bool, String?) -> Void)? // (active, optionalStatusMessage)
+    var onPiPStateChanged: ((Bool, String?) -> Void)?
 
-    func configure(
-        sourceView: UIView,
-        captureSession: AVCaptureSession,
-        isPortrait: Bool,
-        autoStart: Bool
-    ) {
+    func configure(sourceView: UIView, isPortrait: Bool, autoStart: Bool) {
         guard isSupported else { return }
 
         if attachedSourceView === sourceView, let existing = pipController {
             existing.canStartPictureInPictureAutomaticallyFromInline = autoStart
             updateAspect(isPortrait: isPortrait)
-            pipPreviewView?.previewLayer.session = captureSession
             return
         }
 
@@ -61,15 +64,14 @@ final class WebcamPiPManager: NSObject {
         let callVC = AVPictureInPictureVideoCallViewController()
         callVC.preferredContentSize = isPortrait ? CGSize(width: 180, height: 320) : CGSize(width: 320, height: 180)
 
-        let preview = PiPPreviewHostView()
-        preview.previewLayer.session = captureSession
-        preview.translatesAutoresizingMaskIntoConstraints = false
-        callVC.view.addSubview(preview)
+        let sbView = PiPSampleBufferView()
+        sbView.translatesAutoresizingMaskIntoConstraints = false
+        callVC.view.addSubview(sbView)
         NSLayoutConstraint.activate([
-            preview.leadingAnchor.constraint(equalTo: callVC.view.leadingAnchor),
-            preview.trailingAnchor.constraint(equalTo: callVC.view.trailingAnchor),
-            preview.topAnchor.constraint(equalTo: callVC.view.topAnchor),
-            preview.bottomAnchor.constraint(equalTo: callVC.view.bottomAnchor)
+            sbView.leadingAnchor.constraint(equalTo: callVC.view.leadingAnchor),
+            sbView.trailingAnchor.constraint(equalTo: callVC.view.trailingAnchor),
+            sbView.topAnchor.constraint(equalTo: callVC.view.topAnchor),
+            sbView.bottomAnchor.constraint(equalTo: callVC.view.bottomAnchor)
         ])
 
         let contentSource = AVPictureInPictureController.ContentSource(
@@ -81,8 +83,12 @@ final class WebcamPiPManager: NSObject {
         controller.canStartPictureInPictureAutomaticallyFromInline = autoStart
 
         self.videoCallVC = callVC
-        self.pipPreviewView = preview
+        self.sampleBufferView = sbView
         self.pipController = controller
+
+        activeLock.lock()
+        self._displayLayerRef = sbView.displayLayer
+        activeLock.unlock()
     }
 
     func setAutoStart(_ enabled: Bool) {
@@ -109,17 +115,59 @@ final class WebcamPiPManager: NSObject {
             pipController?.stopPictureInPicture()
         }
     }
+
+    /// Called from videoOutputQueue only when PiP window is visible; renders frames with zero main-thread lock.
+    nonisolated func enqueueSampleBufferIfNeeded(_ sampleBuffer: CMSampleBuffer) {
+        activeLock.lock()
+        let active = _isActive
+        let layer = _displayLayerRef
+        activeLock.unlock()
+
+        guard active, let displayLayer = layer else { return }
+
+        // Display immediately in PiP window
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: true) {
+            let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
+            CFDictionarySetValue(
+                dict,
+                Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+                Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
+            )
+        }
+
+        if displayLayer.status == .failed {
+            displayLayer.flush()
+        }
+        if displayLayer.isReadyForMoreMediaData {
+            displayLayer.enqueue(sampleBuffer)
+        }
+    }
+
+    private func setActiveFlag(_ active: Bool) {
+        activeLock.lock()
+        _isActive = active
+        activeLock.unlock()
+    }
 }
 
 extension WebcamPiPManager: AVPictureInPictureControllerDelegate {
+    nonisolated func pictureInPictureControllerWillStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        Task { @MainActor in
+            self.setActiveFlag(true)
+        }
+    }
+
     nonisolated func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
         Task { @MainActor in
+            self.setActiveFlag(true)
             self.onPiPStateChanged?(true, "Đang chạy Webcam PiP (có thể mở app khác)")
         }
     }
 
     nonisolated func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
         Task { @MainActor in
+            self.setActiveFlag(false)
+            self.sampleBufferView?.displayLayer.flushAndRemoveImage()
             self.onPiPStateChanged?(false, nil)
         }
     }
@@ -129,6 +177,7 @@ extension WebcamPiPManager: AVPictureInPictureControllerDelegate {
         failedToStartPictureInPictureWithError error: Error
     ) {
         Task { @MainActor in
+            self.setActiveFlag(false)
             self.onPiPStateChanged?(false, "Không bật được PiP: \(error.localizedDescription)")
         }
     }

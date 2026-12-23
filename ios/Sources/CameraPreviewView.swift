@@ -50,8 +50,13 @@ struct CameraPreviewView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: PreviewContainerView, context: Context) {
-        uiView.previewLayer.session = session
-        uiView.previewLayer.isHidden = hidePreviewLayer
+        // CRITICAL: Never re-assign session repeatedly on every SwiftUI VU-meter tick (causes AVCaptureSession lock stalls)
+        if uiView.previewLayer.session !== session {
+            uiView.previewLayer.session = session
+        }
+        if uiView.previewLayer.isHidden != hidePreviewLayer {
+            uiView.previewLayer.isHidden = hidePreviewLayer
+        }
         uiView.onTapFocus = onTapFocus
         if let connection = uiView.previewLayer.connection {
             let interfaceOrientation = uiView.window?.windowScene?.interfaceOrientation ?? .portrait
@@ -63,15 +68,19 @@ struct CameraPreviewView: UIViewRepresentable {
                 case .portraitUpsideDown: angle = 270
                 default: angle = 90
                 }
-                if connection.isVideoRotationAngleSupported(angle) {
+                if connection.isVideoRotationAngleSupported(angle), connection.videoRotationAngle != angle {
                     connection.videoRotationAngle = angle
                 }
             } else if connection.isVideoOrientationSupported {
+                let targetOri: AVCaptureVideoOrientation
                 switch interfaceOrientation {
-                case .landscapeLeft: connection.videoOrientation = .landscapeLeft
-                case .landscapeRight: connection.videoOrientation = .landscapeRight
-                case .portraitUpsideDown: connection.videoOrientation = .portraitUpsideDown
-                default: connection.videoOrientation = .portrait
+                case .landscapeLeft: targetOri = .landscapeLeft
+                case .landscapeRight: targetOri = .landscapeRight
+                case .portraitUpsideDown: targetOri = .portraitUpsideDown
+                default: targetOri = .portrait
+                }
+                if connection.videoOrientation != targetOri {
+                    connection.videoOrientation = targetOri
                 }
             }
         }
